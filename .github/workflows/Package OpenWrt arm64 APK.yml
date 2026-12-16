@@ -169,15 +169,45 @@ jobs:
           curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 20 --show-error \
             -o build/package-sources/geodata/geosite.dat \
             https://github.com/v2rayA/dist-v2ray-rules-dat/raw/master/geosite.dat
-
+      
       - name: Install apk-tools v3 (static)
         run: |
           set -euo pipefail
           mkdir -p build/apk-tools
-          curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 20 --show-error \
-            -o build/apk-tools/apk-tools-static.apk \
-            https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/apk-tools-static-3.0.11-r0.apk
-          tar -xzf build/apk-tools/apk-tools-static.apk -C build/apk-tools
+          cd build/apk-tools
+
+          REPO="https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64"
+
+          # 下载 Alpine 软件包索引
+          curl --fail --location --retry 3 \
+            --connect-timeout 20 \
+            --show-error \
+            -o APKINDEX.tar.gz \
+            "$REPO/APKINDEX.tar.gz"
+
+          # 自动获取 apk-tools-static 当前版本
+          APK_VERSION="$(tar -xOzf APKINDEX.tar.gz APKINDEX | awk -F: '
+            /^P:apk-tools-static$/ { found=1; next }
+            found && /^V:/ { print substr($0, 3); exit }
+            /^$/ { found=0 }
+          ')"
+
+          if [ -z "$APK_VERSION" ]; then
+            echo "::error::Cannot find apk-tools-static in Alpine APKINDEX"
+            exit 1
+          fi
+
+          echo "Installing apk-tools-static version: $APK_VERSION"
+
+          # 下载对应版本
+          curl --fail --location --retry 3 \
+            --connect-timeout 20 \
+            --show-error \
+            -o apk-tools-static.apk \
+            "$REPO/apk-tools-static-${APK_VERSION}.apk"
+
+          # 解压并验证
+          tar -xzf apk-tools-static.apk
           "$APK_TOOL" --version
 
       - name: Resolve package version
