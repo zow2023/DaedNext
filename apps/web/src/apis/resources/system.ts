@@ -8,7 +8,7 @@ import type {
   RuntimeOverviewRuntimeState,
   RuntimeRevisionReport,
 } from '../types'
-import { useQuery } from '@tanstack/react-query'
+import { queryOptions, useQuery } from '@tanstack/react-query'
 import { useAPIClient } from '~/contexts'
 import { webQueryKeys } from '../query_cache'
 import { useAuthenticatedQueryEnabled } from './shared'
@@ -129,25 +129,27 @@ export function useGeneralStateQuery() {
   return useQuery({
     queryKey: webQueryKeys.general.state(),
     queryFn: async ({ signal }): Promise<GeneralStateView> => {
-      const state = await apiClient.get<GeneralStateAPI>('/general/state', undefined, { signal })
+      const state = await apiClient.get<GeneralStateAPI>('/general/state', { view: 'telemetry' }, { signal })
       return adaptGeneralStateView(state)
     },
     enabled,
   })
 }
 
-export function useInterfacesQuery() {
-  const apiClient = useAPIClient()
-  const enabled = useAuthenticatedQueryEnabled()
-
-  return useQuery({
+export function interfacesQueryOptions(apiClient: APIClientInterface) {
+  return queryOptions({
     queryKey: webQueryKeys.general.interfaces(),
     queryFn: async ({ signal }): Promise<InterfaceResource[]> => {
       const data = await apiClient.get<{ items: InterfaceAPI[] }>('/general/interfaces', { up: true }, { signal })
       return data.items.map(adaptInterface)
     },
-    enabled,
   })
+}
+
+export function useInterfacesQuery() {
+  const apiClient = useAPIClient()
+  const enabled = useAuthenticatedQueryEnabled()
+  return useQuery({ ...interfacesQueryOptions(apiClient), enabled })
 }
 
 export function adaptInterface(iface: InterfaceAPI): InterfaceResource {
