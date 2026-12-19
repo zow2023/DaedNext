@@ -3,6 +3,7 @@ import type { HTTPFormValues } from './ConfigureNodeFormModal/HTTPForm.tsx'
 import type { Hysteria2FormValues } from './ConfigureNodeFormModal/Hysteria2Form.tsx'
 import type { JuicityFormValues } from './ConfigureNodeFormModal/JuicityForm.tsx'
 import type { MasqueFormValues } from './ConfigureNodeFormModal/protocols/masque'
+import type { MieruFormValues } from './ConfigureNodeFormModal/protocols/mieru'
 import type { Socks5FormValues } from './ConfigureNodeFormModal/Socks5Form.tsx'
 import type { SSFormValues } from './ConfigureNodeFormModal/SSForm.tsx'
 import type { SSRFormValues } from './ConfigureNodeFormModal/SSRForm.tsx'
@@ -13,12 +14,14 @@ import { parseNodeUrl } from '@daeuniverse/dae-node-parser'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useTagNodeMutation, useUpdateNodeMutation } from '../apis/index.ts'
+import { useNodeCapabilities } from '../apis/resources/nodes'
 import { AnyTLSForm } from './ConfigureNodeFormModal/AnyTLSForm.tsx'
 import { HTTPForm } from './ConfigureNodeFormModal/HTTPForm.tsx'
 import { Hysteria2Form } from './ConfigureNodeFormModal/Hysteria2Form.tsx'
 import { JuicityForm } from './ConfigureNodeFormModal/JuicityForm.tsx'
 import { GenericNodeForm } from './ConfigureNodeFormModal/protocols/GenericNodeForm'
 import { masqueProtocol } from './ConfigureNodeFormModal/protocols/masque'
+import { mieruProtocol } from './ConfigureNodeFormModal/protocols/mieru'
 import { Socks5Form } from './ConfigureNodeFormModal/Socks5Form.tsx'
 import { SSForm } from './ConfigureNodeFormModal/SSForm.tsx'
 import { SSRForm } from './ConfigureNodeFormModal/SSRForm.tsx'
@@ -47,6 +50,7 @@ type NodeType =
   | 'http'
   | 'socks5'
   | 'masque'
+  | 'mieru'
   | 'unknown'
 
 export interface EditNodeFormModalProps {
@@ -80,6 +84,8 @@ function parseNode(link: string | undefined): { nodeType: NodeType; initialValue
 
 export function EditNodeFormModal({ opened, onClose, node }: EditNodeFormModalProps) {
   const { t } = useTranslation()
+  const { inspect, describe } = useNodeCapabilities()
+  const [diagnosis, setDiagnosis] = useState('')
   const updateNodeMutation = useUpdateNodeMutation()
   const tagNodeMutation = useTagNodeMutation()
   const [actionsPortal, setActionsPortal] = useState<HTMLDivElement | null>(null)
@@ -110,6 +116,7 @@ export function EditNodeFormModal({ opened, onClose, node }: EditNodeFormModalPr
     if (!opened || !node) return
 
     // Reset modal-local editing state whenever a different node enters the dialog.
+    setDiagnosis('')
     setCurrentTag(node.tag || '')
     setManualTab(null)
   }, [opened, node?.id, node?.tag])
@@ -142,6 +149,21 @@ export function EditNodeFormModal({ opened, onClose, node }: EditNodeFormModalPr
       <ScrollableDialogContent size="lg">
         <ScrollableDialogHeader>
           <DialogTitle>{t('editNode')}</DialogTitle>
+          <button
+            type="button"
+            className="text-sm underline"
+            onClick={async () => {
+              const items = await inspect([node.link]).catch(() => [])
+              setDiagnosis(items[0] ? describe(items[0]) : t('nodeCheckUnavailable'))
+            }}
+          >
+            {t('nodeInspect')}
+          </button>
+          {diagnosis && (
+            <p role="status" className="text-muted-foreground text-sm">
+              {diagnosis}
+            </p>
+          )}
         </ScrollableDialogHeader>
         <div className="flex-1 flex flex-col min-h-0">
           <ScrollableDialogBody className="flex-1 space-y-4">
@@ -165,6 +187,7 @@ export function EditNodeFormModal({ opened, onClose, node }: EditNodeFormModalPr
                   <TabsTrigger value="tuic">Tuic</TabsTrigger>
                   <TabsTrigger value="http">HTTP</TabsTrigger>
                   <TabsTrigger value="socks5">SOCKS5</TabsTrigger>
+                  <TabsTrigger value="mieru">Mieru</TabsTrigger>
                   <TabsTrigger value="masque">CONNECT-UDP</TabsTrigger>
                 </TabsList>
               </div>
@@ -243,6 +266,15 @@ export function EditNodeFormModal({ opened, onClose, node }: EditNodeFormModalPr
                 <Socks5Form
                   onLinkGeneration={onLinkGeneration}
                   initialValues={nodeType === 'socks5' ? (initialValues as Socks5FormValues) : undefined}
+                  actionsPortal={actionsPortal}
+                />
+              </TabsContent>
+
+              <TabsContent value="mieru" className="space-y-2 pt-2">
+                <GenericNodeForm
+                  config={mieruProtocol}
+                  onLinkGeneration={onLinkGeneration}
+                  initialValues={nodeType === 'mieru' ? (initialValues as MieruFormValues) : undefined}
                   actionsPortal={actionsPortal}
                 />
               </TabsContent>

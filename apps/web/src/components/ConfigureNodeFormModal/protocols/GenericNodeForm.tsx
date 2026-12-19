@@ -60,8 +60,9 @@ function FormField({
           withAsterisk={field.required}
           min={field.min}
           max={field.max}
-          value={(value as number) ?? 0}
-          onChange={(val) => setValue(field.name, Number(val))}
+          placeholder={field.placeholder}
+          value={(value as number) ?? (field.required ? 0 : '')}
+          onChange={(val) => setValue(field.name, val === '' && !field.required ? undefined : Number(val))}
         />
       )
 
@@ -125,6 +126,7 @@ export function GenericNodeForm<TFormValues extends FieldValues>({
 
   return (
     <form onSubmit={handleSubmit(onSubmit)} className="space-y-2">
+      {config.description && <p className="text-sm text-muted-foreground">{translate(config.description)}</p>}
       {config.fields.map((field) => (
         <FormField
           key={field.name}

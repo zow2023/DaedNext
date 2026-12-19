@@ -91,6 +91,17 @@ For example, use `3600` and `30` for a one-hour cache lifetime and a 30-second
 fallback window after expiry. Save the configuration and click **Reload** in the
 header to apply it.
 
+## Mieru Nodes
+
+Open **Orchestrate → Nodes** and select **Mieru** in the node form, or import a
+`mierus://` share link. Enter the server, TCP port, username, and password.
+Add the node to a group and run the usual node latency check.
+
+Mieru uses the standard handshake with multiplexing off. TCP and UDP traffic
+both travel over the TCP carrier. Subscriptions can contain plain-text or
+Base64-encoded lists of `mierus://` links. Use a build with Mieru support in
+the DaeNext core.
+
 ## Docker Deployment
 
 Prebuilt images are published under:
@@ -164,10 +175,16 @@ pnpm install
 make RUST_WORKSPACE=../DaeNext
 ```
 
-The Makefile auto-detects `./DaeNext`, `../DaeNext`, or `../../DaeNext`. Use
+Make checks `./DaeNext`, then nearby `DaeNext-boringssl` and `DaeNext` directories. Use
 `RUST_WORKSPACE=/path/to/DaeNext` when your checkout uses a different layout.
 
 ### Build Parameters
+
+The default Linux build produces a static PIE for every release target.
+Make passes an explicit Cargo target and appends the static PIE options to
+`RUSTFLAGS`, preserving the CPU baseline. GNU `readelf` checks the result before
+Make copies it to `OUTPUT`. See [cross compilation](docs/build.md#static-pie) for
+the toolchains used by the release jobs.
 
 The Makefile keeps the DaeNext Cargo default features enabled. Its default
 `RUST_FEATURES=native-ebpf` is additive, so a normal product build also includes
@@ -177,10 +194,10 @@ TCP-TLS and QUIC providers.
 | Make or environment parameter           | Default          | Meaning                                                                                                                 |
 | --------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `RUST_WORKSPACE`                        | auto-detected    | Path to the DaeNext Cargo workspace.                                                                                    |
-| `RUST_TARGET`                           | host target      | Rust target triple. Cross builds also require the matching Rust target, linker, C compiler, C++ compiler, and archiver. |
+| `RUST_TARGET`                           | Cargo or host    | Rust target triple. Cross builds also require the matching Rust target, linker, C compiler, C++ compiler, and archiver. |
 | `RUST_TARGET_DIR`                       | `DaeNext/target` | Cargo cache/output directory. Use a different directory for each target or CPU level when builds run concurrently.      |
 | `RUST_FEATURES`                         | `native-ebpf`    | Additional `dae-daemon` Cargo features. This does not disable default features.                                         |
-| `RUSTFLAGS`                             | unset            | Rust compiler flags. Release jobs use it to select the CPU baseline with `-C target-cpu=...`.                           |
+| `RUSTFLAGS`                             | static PIE       | Additional Rust compiler flags. Release jobs use it to select the CPU baseline with `-C target-cpu=...`.                |
 | `CARGO_PROFILE_RELEASE_LTO`             | `fat`            | Selects the default Fat LTO release profile; override only for a controlled comparison build.                           |
 | `CARGO_PROFILE_RELEASE_CODEGEN_UNITS`   | `1`              | Selects the default release codegen-unit count; override only for a controlled comparison build.                        |
 | `OUTPUT`                                | `daed`           | Destination path of the final stripped product binary.                                                                  |
