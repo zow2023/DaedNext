@@ -126,6 +126,7 @@ routing {
     expect(parsed.responseRules[0].target).toBe('accept')
     expect(parsed.preserved).toEqual({
       upstream: ['# upstream comment', '# keep upstream note', "include_upstreams('private.dae')"],
+      resolver: [],
       routing: ['# routing comment', 'strategy: strict'],
       request: ['# request comment', '# keep request note', 'custom_request_directive()'],
       response: ['# response comment', '# keep response note', 'custom_response_directive()'],
@@ -138,5 +139,23 @@ routing {
     expect(generated).toContain('    custom_request_directive()')
     expect(generated).toContain('    custom_response_directive()')
     expect(parseDNSConfig(generated).preserved).toEqual(parsed.preserved)
+  })
+})
+
+describe('bootstrap directive', () => {
+  it.each(['[2400:3200::1]:53', '1.1.1.1:5353'])('preserves %s through both editor modes', (value) => {
+    const config = parseDNSConfig(`dns {
+      bootstrap: '${value}' cache_ttl: 15 # keep this
+      hosts { bootstrap: '192.0.2.10' }
+      upstream { secure: 'https://dns.example/dns-query' }
+    }`)
+    expect(config.bootstrap).toBe(value)
+    expect(config.cacheTtl).toBe(15)
+    expect(config.others).toContain('# keep this')
+    expect(config.others).toContain("bootstrap: '192.0.2.10'")
+    const rendered = generateDNSConfig({ ...config, bootstrap: '127.0.0.1:5353' })
+    expect(rendered).not.toContain(value)
+    expect(parseDNSConfig(rendered).bootstrap).toBe('127.0.0.1:5353')
+    expect(parseDNSConfig(generateDNSConfig({ ...config, bootstrap: '' })).bootstrap).toBeUndefined()
   })
 })

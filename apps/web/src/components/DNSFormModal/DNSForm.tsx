@@ -4,12 +4,15 @@ import { AlertCircle } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 import { useTranslation } from 'react-i18next'
+import { useConfigsQuery } from '~/apis'
 import { DaeEditor } from '~/components/DaeEditor'
+import { FallbackResolverWarning } from '~/components/FallbackResolverWarning'
 import { Alert, AlertDescription, AlertTitle } from '~/components/ui/alert'
 import { Input } from '~/components/ui/input'
 import { Label } from '~/components/ui/label'
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '~/components/ui/tabs'
+import { DEFAULT_DNS_BOOTSTRAP } from '~/constants/dns'
 import {
   createDNSFormDocument,
   editDNSFormDocumentCode,
@@ -17,8 +20,11 @@ import {
   updateDNSFormDocumentFromSimple,
 } from './document'
 import { parseCacheDurationInput } from './parser'
+import { ResolverList } from './ResolverList'
+import { aliasNames, changeDnsNames, resolverIssue } from './resolvers'
 import { RoutingList } from './RoutingList'
 import { UpstreamList } from './UpstreamList'
+import { bootstrapRequired, isBootstrapAddress } from './validation'
 
 type CacheDurationField = 'cacheTtl' | 'staleRetention'
 
@@ -47,9 +53,20 @@ export function DNSForm({
   const [document, setDocument] = useState(() => initialDocument.document)
   const [modeError, setModeError] = useState<Error | null>(() => initialDocument.error ?? null)
   const { parsed: parsedConfig, text: configStr } = document
+  const { data: configs } = useConfigsQuery(opened)
+  const fallback = configs?.configs.find((item) => item.selected)?.global.fallbackResolver
+  const needsBootstrap = bootstrapRequired(parsedConfig)
+  const bootstrap = parsedConfig.bootstrap?.trim()
+  const invalidBootstrap = Boolean(bootstrap && !isBootstrapAddress(bootstrap))
   const [invalidCacheInput, setInvalidCacheInput] = useState<Partial<Record<CacheDurationField, string>>>({})
   const invalidCacheDuration =
     invalidCacheInput.cacheTtl !== undefined || invalidCacheInput.staleRetention !== undefined
+
+  const invalidSimpleInput = invalidCacheDuration || invalidBootstrap
+  const invalidResolver = parsedConfig.resolvers.some((group) => resolverIssue(parsedConfig, group))
+  const resolverNames = [...parsedConfig.resolvers.map((group) => group.name), ...aliasNames(parsedConfig)].filter(
+    Boolean,
+  )
 
   const setParsedConfig = (parsed: DNSConfig) => {
     setDocument(updateDNSFormDocumentFromSimple(parsed))
@@ -66,12 +83,12 @@ export function DNSForm({
   // Expose values getter
   useEffect(() => {
     bindGetValues(() => {
-      return mode === 'simple' && invalidCacheDuration ? null : { name, text: document.text }
+      return mode === 'simple' && (invalidSimpleInput || invalidResolver) ? null : { name, text: document.text }
     })
-  }, [bindGetValues, document.text, invalidCacheDuration, mode, name])
+  }, [bindGetValues, document.text, invalidSimpleInput, invalidResolver, mode, name])
 
   const handleModeChange = (newMode: 'simple' | 'code') => {
-    if (newMode === mode || (mode === 'simple' && invalidCacheDuration)) return
+    if (newMode === mode || (mode === 'simple' && invalidSimpleInput)) return
     if (mode === 'code' && newMode === 'simple') {
       const synchronized = updateDNSFormDocumentFromCode(document)
       if (!synchronized.ok) {
@@ -115,6 +132,8 @@ export function DNSForm({
           <TabsTrigger value="code">{t('actions.advanced mode')}</TabsTrigger>
         </TabsList>
 
+        <FallbackResolverWarning resolver={fallback} dns={mode === 'simple' ? parsedConfig.upstreams : configStr} />
+
         <TabsContent value="simple" className="space-y-8 pt-2">
           <div className="grid gap-4 sm:grid-cols-2">
             <Input
@@ -136,9 +155,32 @@ export function DNSForm({
               error={invalidCacheInput.staleRetention !== undefined ? t('dnsConfig.cacheDurationInvalid') : undefined}
             />
           </div>
+          <Input
+            label={t('dnsConfig.bootstrap')}
+            description={t('dnsConfig.bootstrapDescription')}
+            placeholder={DEFAULT_DNS_BOOTSTRAP}
+            value={parsedConfig.bootstrap ?? ''}
+            onChange={(event) => setParsedConfig({ ...parsedConfig, bootstrap: event.target.value })}
+            withAsterisk={needsBootstrap}
+            aria-required={needsBootstrap}
+            autoComplete="off"
+            spellCheck={false}
+            error={
+              invalidBootstrap
+                ? t('dnsConfig.bootstrapInvalid')
+                : needsBootstrap && !bootstrap
+                  ? t('dnsConfig.bootstrapRequired')
+                  : undefined
+            }
+          />
           <UpstreamList
             upstreams={parsedConfig.upstreams}
-            onChange={(upstreams) => setParsedConfig({ ...parsedConfig, upstreams })}
+            onChange={(upstreams) => setParsedConfig(changeDnsNames(parsedConfig, { upstreams }))}
+          />
+
+          <ResolverList
+            config={parsedConfig}
+            onChange={(resolvers) => setParsedConfig(changeDnsNames(parsedConfig, { resolvers }))}
           />
 
           <div className="border-t pt-4">
@@ -146,6 +188,7 @@ export function DNSForm({
               type="request"
               rules={parsedConfig.requestRules}
               upstreams={parsedConfig.upstreams}
+              resolvers={resolverNames}
               onChange={(requestRules) => setParsedConfig({ ...parsedConfig, requestRules })}
             />
           </div>
@@ -155,13 +198,14 @@ export function DNSForm({
               type="response"
               rules={parsedConfig.responseRules}
               upstreams={parsedConfig.upstreams}
+              resolvers={resolverNames}
               onChange={(responseRules) => setParsedConfig({ ...parsedConfig, responseRules })}
             />
           </div>
 
           <p className="text-xs text-muted-foreground">{t('dnsConfig.simpleNote')}</p>
 
-          {parsedConfig.others && (
+          {(parsedConfig.others || parsedConfig.preserved.resolver.length > 0) && (
             <Alert>
               <AlertCircle className="h-4 w-4" />
               <AlertTitle>{t('dnsConfig.unparsedTitle')}</AlertTitle>

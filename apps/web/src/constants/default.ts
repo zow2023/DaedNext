@@ -15,6 +15,7 @@ import type {
 import type { GlobalInput } from '~/apis/types'
 
 import { DEFAULT_RESIDENT_RUNTIME_PROFILE, Policy } from '~/apis/types'
+import { DEFAULT_DNS_BOOTSTRAP_LINE } from './dns'
 import { DialMode, LogLevel, TcpCheckHttpMethod, TLSImplementation, UTLSImitate } from './misc'
 
 function defaultEndpointURL() {
@@ -50,7 +51,7 @@ export const DEFAULT_ENABLE_LOCAL_TCP_FAST_REDIRECT = false
 export const DEFAULT_PPROF_PORT = 0
 export const DEFAULT_BANDWIDTH_MAX_TX = '200 mbps'
 export const DEFAULT_BANDWIDTH_MAX_RX = '1 gbps'
-export const DEFAULT_FALLBACK_RESOLVER = '8.8.8.8:53'
+export const DEFAULT_FALLBACK_RESOLVER = ''
 
 export const DEFAULT_CONFIG_NAME = 'global'
 export const DEFAULT_DNS_NAME = 'default'
@@ -98,6 +99,7 @@ fallback: ${DEFAULT_GROUP_NAME}
 `.trim()
 
 export const DEFAULT_DNS = `
+${DEFAULT_DNS_BOOTSTRAP_LINE}
 upstream {
   alidns: 'udp://223.5.5.5:53'
   googledns: 'tcp+udp://8.8.8.8:53'
