@@ -249,13 +249,18 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/package_openwrt_arm64.sh
-          build_rootfs "$OUT_DIR/daed" "$OUT_DIR/rootfs"
+
+          # ELF 架构必须传 aarch64
+          build_rootfs "$OUT_DIR/daed" "$OUT_DIR/rootfs" aarch64
+
           for package_arch in $OPENWRT_ARM64_PACKAGE_ARCHES; do
             build_ipk "$OUT_DIR/rootfs" "$OUT_DIR/ipk-control-$package_arch" \
               "$OUT_DIR/daed_${PACKAGE_VERSION}-r${PACKAGE_RELEASE}_openwrt_${package_arch}_jemalloc.ipk" "$package_arch"
+
             build_apk "$OUT_DIR/rootfs" "$OUT_DIR/apk-scripts-$package_arch" \
               "$OUT_DIR/daed-${PACKAGE_VERSION}-r${PACKAGE_RELEASE}.openwrt-${package_arch}-jemalloc.apk" "$package_arch"
           done
+
           sha256sum "$OUT_DIR"/*.ipk "$OUT_DIR"/*.apk >"$OUT_DIR/SHA256SUMS"
           file "$OUT_DIR/rootfs/usr/bin/daed" >"$OUT_DIR/daed-openwrt-arm64.file"
 
