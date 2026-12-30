@@ -1,7 +1,14 @@
 import type { APIClientInterface, APIQueryValue } from '~/apis/client'
 import type { APIRequestOptions } from '~/apis/request_abort'
-import type { ConfigGlobal, GeodataKind } from '~/apis/types'
+import type {
+  ConfigGlobal,
+  DAEBundleGroupSubscription,
+  GeodataKind,
+  PoolFields,
+  SubscriptionNameFilter,
+} from '~/apis/types'
 
+import { noticePattern, premiumPattern } from '~/apis/subscription_filters'
 import {
   getMockRuntimeOverview,
   isMockMode,
@@ -15,9 +22,11 @@ import {
   mockSubscriptions,
   mockUser,
 } from './data'
+import { mockFilter } from './subscription_filter'
 
 type QueryRecord = Record<string, APIQueryValue>
 interface MockLatencyResult {
+  familyResults?: import('~/apis/types').LatencyFamily[]
   id: string
   latencyMs: number
   alive: boolean
@@ -26,6 +35,11 @@ interface MockLatencyResult {
 }
 
 interface MockLatencyJob {
+  snapshot_seq: number
+  saved: number
+  unfinished_ids: number[]
+  failed_ids: number[]
+  job_id: string
   id: number
   status: string
   total: number
@@ -45,6 +59,8 @@ const subscriptionIDPattern = /^sub-(\d+)$/
 const subscriptionNodeIDPattern = /^sub(\d+)-node-(\d+)$/
 const groupNodesPathPattern = /^\/groups\/([^/]+)\/nodes$/
 const groupSubscriptionsPathPattern = /^\/groups\/([^/]+)\/subscriptions$/
+const fixedAckPattern = /^\/groups\/([^/]+)\/fixed\/ack$/
+const routingPathPattern = /^\/routings\/(\d+)$/
 const groupPathPattern = /^\/groups\/([^/]+)$/
 const subscriptionRefreshPathPattern = /^\/subscriptions\/([^/]+)\/refresh$/
 const geodataSettingsPathPattern = /^\/geodata\/(geosite|geoip)\/settings$/
@@ -78,6 +94,7 @@ const mockStorage = new Map<string, string>([
 const mockLatencyById = new Map<string, MockLatencyResult>()
 let mockLatencyJob: MockLatencyJob | null = null
 let mockNextLatencyJobID = 1
+const mockRequests = new Map<string, { digest: string; job: MockLatencyJob }>()
 let mockRuntimeLogLevel = 'error'
 let mockGeodataSourceUrls: Record<GeodataKind, string> = {
   geosite: '',
@@ -138,6 +155,8 @@ let mockLogSettings = {
   minMaxBytes: 5 * 1024 * 1024,
   maxMaxBytes: 200 * 1024 * 1024,
 }
+const logWordSeparator = /\s+/
+let mockGeneration = 1
 let mockLogs = [
   {
     id: 1,
@@ -234,6 +253,7 @@ function formatMockGlobalConfig(global: ConfigGlobal) {
   pushDAEValue(lines, 'allow_insecure', global.allowInsecure)
   pushDAECSVValue(lines, 'tcp_check_url', global.tcpCheckUrl)
   pushDAEValue(lines, 'tcp_check_http_method', global.tcpCheckHttpMethod)
+  pushDAEValue(lines, 'tcp_check_http_status', global.tcpCheckHttpStatus)
   pushDAECSVValue(lines, 'udp_check_dns', global.udpCheckDns)
   pushDAEValue(lines, 'check_interval', global.checkInterval)
   pushDAEValue(lines, 'check_tolerance', global.checkTolerance)
@@ -435,7 +455,11 @@ function updateMockGeodata(kind: GeodataKind) {
 
 function buildMockDAEBundle() {
   return {
-    schemaVersion: 1,
+    schemaVersion: mockGroups.groups.some((g) => g.followSubscriptionUpdates)
+      ? 4
+      : mockGroups.groups.some((g) => g.subscriptions.some((b) => b.nameFilter))
+        ? 2
+        : 1,
     exportedAt: new Date().toISOString(),
     mode: mockStorage.get('mode') || 'rule',
     defaults: {
@@ -473,6 +497,7 @@ function buildMockDAEBundle() {
       useProxy: subscription.useProxy,
       fetchDns: subscription.fetchDns,
       nodeDns: subscription.nodeDns,
+      excludeKeywords: subscription.excludeKeywords,
       status: subscription.status,
       info: subscription.info,
       tag: subscription.tag ?? null,
@@ -490,10 +515,12 @@ function buildMockDAEBundle() {
       id: numericID(group.id),
       name: group.name,
       policy: group.policy,
+      followSubscriptionUpdates: group.followSubscriptionUpdates,
       policyParams: group.policyParams,
       nodeIds: group.nodes.map((node) => numericID(node.id)),
       subscriptionBindings: group.subscriptions.map((subscription) => ({
         subscriptionId: numericID(subscription.subscription.id),
+        nameFilter: subscription.nameFilter,
         nameFilterRegex: subscription.nameFilterRegex ?? null,
       })),
     })),
@@ -566,7 +593,15 @@ export class MockAPIClient implements APIClientInterface {
       case 'GET /runtime/log-level':
         return { level: mockRuntimeLogLevel } as T
       case 'GET /logs':
-        return { items: filterMockLogs(query) } as T
+        return {
+          items: filterMockLogs(query),
+          generation: String(mockGeneration),
+          visibleCount: mockLogs.length,
+          earliestId: mockLogs[0]?.id ?? 0,
+          latestId: mockLogs.at(-1)?.id ?? 0,
+          droppedCount: 0,
+          lastExitSummary: null,
+        } as T
       case 'GET /logs/settings':
         return mockLogSettings as T
       case 'GET /geodata':
@@ -574,13 +609,24 @@ export class MockAPIClient implements APIClientInterface {
       case 'GET /geodata/settings':
         return mockGeodataSettings() as T
       case 'GET /nodes/latencies':
-        return { items: Array.from(mockLatencyById.values()), job: mockLatencyJob } as T
+        return {
+          items: Array.from(mockLatencyById.values()),
+          ttl_sec: 1800,
+          server_now: Math.floor(Date.now() / 1000),
+          job: mockLatencyJob,
+        } as T
       case 'POST /nodes/latencies':
         return updateMockLatencyJob(body) as T
-      case 'GET /nodes/latencies/job':
-        return { job: mockLatencyJob } as T
+      case 'GET /nodes/latencies/job': {
+        const job = query?.client_request_id
+          ? mockRequests.get(String(query.client_request_id))?.job
+          : query?.job_id
+            ? Array.from(mockRequests.values()).find((row) => row.job.job_id === query.job_id)?.job
+            : mockLatencyJob
+        return { job: job ?? null } as T
+      }
       case 'DELETE /nodes/latencies/job': {
-        const requestedID = Number((body as { id?: number } | undefined)?.id)
+        const requestedID = Number((body as { job_id?: string } | undefined)?.job_id)
         if (!mockLatencyJob || mockLatencyJob.id !== requestedID) {
           throw new Error('manual latency probe job does not match current job')
         }
@@ -595,7 +641,7 @@ export class MockAPIClient implements APIClientInterface {
         return { job: mockLatencyJob } as T
       }
       case 'GET /nodes':
-        if (toQueryBool(query?.independent) === false) {
+        if (query?.independent !== undefined && !toQueryBool(query.independent)) {
           const subscriptionNodes = mockSubscriptions.subscriptions.flatMap((subscription) =>
             subscription.nodes.items.map((node) => toMockNodeAPI(node, subscription.id)),
           )
@@ -622,6 +668,7 @@ export class MockAPIClient implements APIClientInterface {
             useProxy: subscription.useProxy,
             fetchDns: subscription.fetchDns,
             nodeDns: subscription.nodeDns,
+            excludeKeywords: subscription.excludeKeywords,
             nodeCount: subscription.nodes.items.length,
             ...(toQueryArray(query?.expand).includes('nodes')
               ? {
@@ -646,8 +693,13 @@ export class MockAPIClient implements APIClientInterface {
                 id: numericID(group.id),
                 name: group.name,
                 policy: group.policy,
+                followSubscriptionUpdates: group.followSubscriptionUpdates,
+                pendingWarning: group.pendingWarning,
                 policyParams: group.policyParams,
-                version: 1,
+                version: group.version ?? 1,
+                subscriptionScope: group.subscriptionScope,
+                nodeFilter: group.nodeFilter,
+                excludedSubscriptionIds: group.excludedSubscriptionIds,
                 nodeCount: group.nodes.length,
                 subscriptionCount: group.subscriptions.length,
                 firstNode: group.nodes[0] ? toMockNodeAPI(group.nodes[0]) : null,
@@ -658,6 +710,7 @@ export class MockAPIClient implements APIClientInterface {
                 bestNode: materializedCandidates[0] ? toMockNodeAPI(materializedCandidates[0]) : null,
                 subscriptions: subscriptions.map((binding) => ({
                   subscriptionId: numericID(binding.subscription.id),
+                  nameFilter: binding.nameFilter,
                   nameFilterRegex: binding.nameFilterRegex,
                   matchedCount: binding.matchedCount,
                   sampleMatchedNodes: binding.matchedNodes.slice(0, 5).map((node) => toMockNodeAPI(node)),
@@ -675,12 +728,18 @@ export class MockAPIClient implements APIClientInterface {
           items: mockGroups.groups.map((group) => ({
             id: numericID(group.id),
             name: group.name,
-            version: 1,
+            version: group.version ?? 1,
+            subscriptionScope: group.subscriptionScope,
+            nodeFilter: group.nodeFilter,
+            excludedSubscriptionIds: group.excludedSubscriptionIds,
             policy: group.policy,
+            followSubscriptionUpdates: group.followSubscriptionUpdates,
+            pendingWarning: group.pendingWarning,
             policyParams: group.policyParams,
             nodes: group.nodes.map((node) => toMockNodeAPI(node)),
             subscriptions: group.subscriptions.map(materializeMockGroupSubscriptionBinding).map((binding) => ({
               subscriptionId: numericID(binding.subscription.id),
+              nameFilter: binding.nameFilter,
               nameFilterRegex: binding.nameFilterRegex,
               matchedCount: binding.matchedCount,
               matchedNodes: binding.matchedNodes.map((node) => toMockNodeAPI(node)),
@@ -918,6 +977,7 @@ export class MockAPIClient implements APIClientInterface {
     }
 
     if (method === 'DELETE' && path === '/logs') {
+      mockGeneration++
       mockLogs = []
       return { cleared: true } as T
     }
@@ -939,17 +999,44 @@ export class MockAPIClient implements APIClientInterface {
     }
 
     const groupSubscriptionsMatch = path.match(groupSubscriptionsPathPattern)
-    if (groupSubscriptionsMatch && (method === 'POST' || method === 'DELETE')) {
-      const payload = body as { subscriptionIds?: number[]; nameFilterRegex?: string | null }
-      const updated =
-        method === 'POST'
-          ? addMockGroupSubscriptions(
-              groupSubscriptionsMatch[1],
-              payload.subscriptionIds ?? [],
-              payload.nameFilterRegex ?? null,
-            )
-          : deleteMockGroupSubscriptions(groupSubscriptionsMatch[1], payload.subscriptionIds ?? [])
-      return { updated } as T
+    if (groupSubscriptionsMatch && (method === 'PUT' || method === 'POST' || method === 'DELETE')) {
+      const group = findMockGroup(groupSubscriptionsMatch[1])
+      if (!group) throw new Error('Unknown group')
+      const payload = body as MockProposal
+      const current = new Map(
+        group.subscriptions.map((b) => {
+          const subscriptionId = numericID(b.subscription.id)
+          return [subscriptionId, { subscriptionId, nameFilter: b.nameFilter, nameFilterRegex: b.nameFilterRegex }]
+        }),
+      )
+      if (method === 'PUT') current.clear()
+      for (const b of mockBindings(payload)) {
+        if (method === 'DELETE') current.delete(b.subscriptionId)
+        else
+          current.set(b.subscriptionId, {
+            subscriptionId: b.subscriptionId,
+            nameFilter: b.nameFilter,
+            nameFilterRegex: b.nameFilterRegex,
+          })
+      }
+      const bindings = [...current.values()]
+      const result = previewMockGroupSubscriptions({ ...payload, bindings, groupId: group.id })
+      if (result.validationError) throw new Error(result.validationError)
+      group.subscriptionScope = payload.subscriptionScope
+      group.excludedSubscriptionIds = payload.excludedSubscriptionIds
+      group.nodeFilter = payload.nodeFilter
+      group.subscriptions = mockSources(payload, bindings).map((binding) => {
+        const subscription = findMockSubscription(binding.subscriptionId)!
+        const { id, updatedAt, tag, link, status, info } = subscription
+        return {
+          ...binding,
+          subscription: { id, updatedAt, tag, link, status, info },
+          matchedCount: 0,
+          matchedNodes: [],
+        }
+      })
+      group.version = (group.version ?? 1) + 1
+      return { updated: bindings.length, version: group.version } as T
     }
 
     const subscriptionRefreshMatch = path.match(subscriptionRefreshPathPattern)
@@ -958,7 +1045,48 @@ export class MockAPIClient implements APIClientInterface {
       return { id } as T
     }
 
+    const fixedAck = path.match(fixedAckPattern)
+    if (method === 'POST' && fixedAck) {
+      const group = findMockGroup(fixedAck[1])
+      if (!group?.pendingWarning || group.pendingWarning.changeId !== (body as { changeId: string }).changeId)
+        throw new Error('Warning changed or cleared')
+      group.pendingWarning = null
+      return { id: numericID(group.id), pendingWarning: null } as T
+    }
+
+    if (method === 'POST' && path === '/routings') {
+      const { name, routing } = body as { name: string; routing: string }
+      const id = Date.now()
+      mockRoutings.routings.push({ id: String(id), name, selected: false, routing: { string: routing } })
+      return { id } as T
+    }
+    const routingMatch = path.match(routingPathPattern)
+    if (method === 'PUT' && routingMatch) {
+      const id = Number(routingMatch[1])
+      const item = mockRoutings.routings.find((r) => numericID(r.id) === id)
+      if (!item) throw new Error('Unknown routing')
+      const input = body as { name?: string; routing?: string }
+      if (input.routing !== undefined) item.routing = { string: input.routing }
+      if (input.name !== undefined) item.name = input.name
+      return { id } as T
+    }
     const groupMatch = path.match(groupPathPattern)
+    if (method === 'PUT' && groupMatch) {
+      const group = findMockGroup(groupMatch[1])
+      if (!group) throw new Error('Unknown group')
+      const input = body as Partial<typeof group> & { expectedVersion?: number }
+      if (input.expectedVersion !== undefined && input.expectedVersion !== (group.version ?? 1))
+        throw new Error('Group changed')
+      if (input.policy) group.policy = input.policy
+      if (input.name) group.name = input.name
+      if (input.policyParams) group.policyParams = input.policyParams
+      group.followSubscriptionUpdates =
+        group.policy === 'fixed'
+          ? (input.followSubscriptionUpdates ?? group.followSubscriptionUpdates ?? false)
+          : undefined
+      group.version = (group.version ?? 1) + 1
+      return { id: numericID(group.id), version: group.version } as T
+    }
     if (method === 'DELETE' && groupMatch) {
       return { removed: deleteMockGroup(groupMatch[1]) } as T
     }
@@ -1027,13 +1155,37 @@ function filterMockLogs(query?: QueryRecord) {
   const keyword = String(query?.q || '').toLowerCase()
   const limit = toQueryNumber(query?.limit, 500)
   return mockLogs
-    .filter((entry) => level === 'all' || !level || entry.level === level)
     .filter((entry) => {
-      if (!keyword) return true
-      const fields = Object.entries(entry.fields || {})
-        .map(([key, value]) => `${key}=${value}`)
-        .join(' ')
-      return `${entry.message} ${fields}`.toLowerCase().includes(keyword)
+      const levels = ['panic', 'fatal', 'error', 'warn', 'info', 'debug', 'trace']
+      if (
+        level !== 'all' &&
+        (level.endsWith('+') ? levels.indexOf(entry.level) > levels.indexOf(level.slice(0, -1)) : level !== entry.level)
+      )
+        return false
+      if (
+        query?.category &&
+        query.category !== 'all' &&
+        (entry.fields as Record<string, string | undefined> | undefined)?.category !== query.category
+      )
+        return false
+      const ts = Date.parse(entry.ts) / 1000
+      if (
+        ts < Number(query?.from ?? 0) ||
+        ts > Number(query?.to ?? Infinity) ||
+        entry.id >= Number(query?.before_id ?? Infinity)
+      )
+        return false
+      return keyword
+        .split(logWordSeparator)
+        .every(
+          (word) =>
+            (!word.includes('=') && entry.message.toLowerCase().includes(word)) ||
+            Object.entries(entry.fields ?? {}).some(([k, v]) =>
+              word.includes('=')
+                ? `${k}=${v}`.toLowerCase() === word
+                : k.toLowerCase().includes(word) || String(v).toLowerCase().includes(word),
+            ),
+        )
     })
     .slice(-limit)
 }
@@ -1075,8 +1227,6 @@ function optionalNumericID(value?: string | number | null): number | undefined {
 function allMockLatencyNodeIds() {
   const ids = new Set<string>()
   const addID = (id: string | number) => {
-    ids.add(String(id))
-
     const parsed = numericID(id)
     if (parsed > 0) {
       ids.add(String(parsed))
@@ -1180,59 +1330,111 @@ function findMockNode(nodeID: string | number) {
   return null
 }
 
-function compileMockNameFilter(nameFilterRegex?: string | null) {
-  const trimmed = nameFilterRegex?.trim()
-  return trimmed ? new RegExp(trimmed) : null
+interface MockProposal extends PoolFields {
+  groupId?: string
+  expectedVersion?: number
+  bindings?: DAEBundleGroupSubscription[]
+  subscriptionIds?: number[]
+  nameFilterRegex?: string | null
+  nameFilter?: SubscriptionNameFilter | null
 }
-
-function mockSubscriptionMatchedNodes(subscriptionID: string | number, nameFilterRegex?: string | null) {
-  const subscription = findMockSubscription(subscriptionID)
-  if (!subscription) return []
-
-  const regex = compileMockNameFilter(nameFilterRegex)
-  return subscription.nodes.items
-    .filter((node) => !regex || regex.test(node.name))
-    .map((node) => ({
-      ...node,
-      address: '',
-      tag: null,
-      subscriptionID: subscription.id,
+function mockBindings(payload: MockProposal): DAEBundleGroupSubscription[] {
+  return (
+    payload.bindings ??
+    (payload.subscriptionIds ?? []).map((subscriptionId) => ({
+      subscriptionId,
+      nameFilterRegex: payload.nameFilterRegex,
+      nameFilter: payload.nameFilter,
     }))
+  )
 }
-
+function mockSources(pool: PoolFields, bindings: DAEBundleGroupSubscription[]) {
+  if (pool.subscriptionScope !== 'all') return bindings
+  return mockSubscriptions.subscriptions
+    .map((s) => numericID(s.id))
+    .filter((id) => !pool.excludedSubscriptionIds?.includes(id))
+    .map(
+      (id) =>
+        bindings.find((b) => b.subscriptionId === id) ?? {
+          subscriptionId: id,
+          nameFilter: null,
+          nameFilterRegex: null,
+        },
+    )
+}
+function mockPool(pool: PoolFields, binding: Pick<DAEBundleGroupSubscription, 'nameFilter' | 'nameFilterRegex'>) {
+  const rules = pool.nodeFilter?.rules.map((r) => mockFilter({ nameFilter: { version: 1, ...r } })) ?? []
+  const global = pool.nodeFilter?.globalExclude
+  const drop = [
+    global?.regex,
+    ...(global?.presets ?? []).map((id) => (id === 'info_nodes' ? noticePattern : premiumPattern)),
+  ]
+    .filter(Boolean)
+    .map((exclude) => mockFilter({ nameFilter: { version: 1, exclude } }))
+  const source = mockFilter(binding)
+  return (node: Parameters<typeof source>[0]) => {
+    const matches = rules.map((r) => r(node))
+    if (matches.length && !matches.includes('keep')) return matches.includes('excluded') ? 'excluded' : 'miss'
+    return source(node) === 'keep' && drop.some((f) => f(node) === 'excluded') ? 'excluded' : source(node)
+  }
+}
 function previewMockGroupSubscriptions(body: unknown) {
-  const payload = body as { subscriptionIds?: Array<string | number>; nameFilterRegex?: string | null }
-  const seen = new Set<string>()
+  const payload = body as MockProposal
+  const group = payload.groupId ? findMockGroup(payload.groupId) : undefined
+  if (group && payload.expectedVersion != null && payload.expectedVersion !== (group.version ?? 1))
+    throw new Error('Group changed, refresh the preview')
+  const members = new Set(group?.nodes.map((node) => numericID(node.id)))
+  const seen = new Set<number>()
   let matchedCount = 0
   let sampledCount = 0
   const items = []
-
-  for (const subscriptionID of payload.subscriptionIds ?? []) {
-    const key = String(subscriptionID)
-    if (seen.has(key)) continue
-    seen.add(key)
-    const matchedNodes = mockSubscriptionMatchedNodes(subscriptionID, payload.nameFilterRegex)
-    const remainingTotalSamples = Math.max(0, MOCK_GROUP_SUBSCRIPTION_PREVIEW_TOTAL_SAMPLE_LIMIT - sampledCount)
+  for (const binding of mockSources(payload, mockBindings(payload))) {
+    const { subscriptionId } = binding
+    if (seen.has(subscriptionId)) continue
+    seen.add(subscriptionId)
+    const subscription = findMockSubscription(subscriptionId)
+    if (!subscription) throw new Error('Unknown subscription')
+    const decide = mockPool(payload, binding)
+    const nodes = subscription.nodes.items.map(({ id, name, protocol }) => ({ id: numericID(id), name, protocol }))
+    const matchedNodes = nodes.filter((node) => decide(node) === 'keep')
+    const dropped = nodes.filter((node) => decide(node) === 'excluded')
+    for (const node of matchedNodes) members.add(node.id)
+    const remaining = MOCK_GROUP_SUBSCRIPTION_PREVIEW_TOTAL_SAMPLE_LIMIT - sampledCount
     const sampleMatchedNodes = matchedNodes.slice(
       0,
-      Math.min(MOCK_GROUP_SUBSCRIPTION_PREVIEW_PER_SUBSCRIPTION_SAMPLE_LIMIT, remainingTotalSamples),
+      Math.min(MOCK_GROUP_SUBSCRIPTION_PREVIEW_PER_SUBSCRIPTION_SAMPLE_LIMIT, remaining),
     )
     sampledCount += sampleMatchedNodes.length
     matchedCount += matchedNodes.length
     items.push({
-      subscriptionId: subscriptionID,
+      subscriptionId,
+      totalCount: nodes.length,
+      protocols: [...new Set(nodes.map((node) => node.protocol))].sort(),
+      excludedCount: dropped.length,
+      sampleExcludedNodes: dropped.slice(0, 3),
       matchedCount: matchedNodes.length,
       sampleMatchedNodes,
       sampleTruncated: matchedNodes.length > sampleMatchedNodes.length,
     })
   }
-
-  return { matchedCount, items }
+  const validationError = group?.policy === 'fixed' && members.size > 1 ? 'fixed group can match only one node' : null
+  return {
+    poolVersion: 1,
+    filterVersion: 2,
+    inputVersion: 1,
+    matchedCount,
+    finalCount: members.size,
+    items,
+    validationError,
+  }
 }
 
 function materializeMockGroupSubscriptionBinding(binding: (typeof mockGroups.groups)[number]['subscriptions'][number]) {
   const subscription = findMockSubscription(binding.subscription.id)
-  const matchedNodes = mockSubscriptionMatchedNodes(binding.subscription.id, binding.nameFilterRegex)
+  const decide = mockPool(mockGroups.groups.find((g) => g.subscriptions.includes(binding)) ?? {}, binding)
+  const matchedNodes = (subscription?.nodes.items ?? [])
+    .filter((node) => decide(node) === 'keep')
+    .map((node) => ({ ...node, address: '', tag: null, subscriptionID: binding.subscription.id }))
 
   return {
     ...binding,
@@ -1290,56 +1492,6 @@ function replaceMockGroupNodes(groupID: string | number, nodeIDs: number[]) {
   return replacements.length
 }
 
-function addMockGroupSubscriptions(
-  groupID: string | number,
-  subscriptionIDs: number[],
-  nameFilterRegex: string | null,
-) {
-  const group = findMockGroup(groupID)
-  if (!group) return 0
-  compileMockNameFilter(nameFilterRegex)
-
-  let updated = 0
-  const existingSubscriptionIDs = new Set(group.subscriptions.map((binding) => numericID(binding.subscription.id)))
-
-  for (const subscriptionID of subscriptionIDs) {
-    if (existingSubscriptionIDs.has(subscriptionID)) continue
-
-    const subscription = findMockSubscription(subscriptionID)
-    if (!subscription) continue
-
-    group.subscriptions.push({
-      matchedCount: mockSubscriptionMatchedNodes(subscription.id, nameFilterRegex).length,
-      nameFilterRegex,
-      subscription: {
-        id: subscription.id,
-        updatedAt: subscription.updatedAt,
-        tag: subscription.tag,
-        link: subscription.link,
-        status: subscription.status,
-        info: subscription.info,
-      },
-      matchedNodes: [],
-    })
-    existingSubscriptionIDs.add(subscriptionID)
-    updated += 1
-  }
-
-  return updated
-}
-
-function deleteMockGroupSubscriptions(groupID: string | number, subscriptionIDs: number[]) {
-  const group = findMockGroup(groupID)
-  if (!group) return 0
-
-  const deletedSubscriptionIDs = new Set(subscriptionIDs)
-  const before = group.subscriptions.length
-  group.subscriptions = group.subscriptions.filter(
-    (binding) => !deletedSubscriptionIDs.has(numericID(binding.subscription.id)),
-  )
-  return before - group.subscriptions.length
-}
-
 function deleteMockGroup(groupID: string | number) {
   const id = numericID(groupID)
   const before = mockGroups.groups.length
@@ -1364,44 +1516,50 @@ function refreshMockSubscription(subscriptionID: string | number) {
 }
 
 function requestedMockLatencyNodeIds(body: unknown) {
-  const ids = (body as { ids?: unknown })?.ids
-  if (!Array.isArray(ids)) return allMockLatencyNodeIds()
-
-  const allIds = allMockLatencyNodeIds()
-  const requestedIds = new Set<string>()
-
-  for (const rawId of ids) {
-    const id = String(rawId)
-    if (!id || id === 'NaN' || id === '0' || id === 'null' || id === 'undefined') {
-      continue
-    }
-
-    requestedIds.add(id)
-
-    const parsed = numericID(id)
-    if (parsed <= 0) {
-      continue
-    }
-
-    requestedIds.add(String(parsed))
-    for (const candidate of allIds) {
-      if (numericID(candidate) === parsed) {
-        requestedIds.add(candidate)
-      }
-    }
+  const req = body as { scope: string; ids?: number[]; group_id?: number; subscription_id?: number }
+  const all = allMockLatencyNodeIds()
+  if (req.scope === 'all' && req.ids === undefined && !req.subscription_id && !req.group_id) return all
+  if (req.scope === 'group') {
+    const group = mockGroups.groups.find((item) => numericID(item.id) === req.group_id)
+    if (!group) throw new Error('unknown group')
+    return Array.from(
+      new Set(
+        [
+          ...group.nodes,
+          ...group.subscriptions.flatMap((binding) => materializeMockGroupSubscriptionBinding(binding).matchedNodes),
+        ].map((node) => String(numericID(node.id))),
+      ),
+    )
   }
-
-  return requestedIds.size > 0 ? Array.from(requestedIds) : allIds
+  if (req.scope === 'subscription') {
+    const sub = mockSubscriptions.subscriptions.find((item) => numericID(item.id) === req.subscription_id)
+    if (!sub) throw new Error('unknown subscription')
+    return sub.nodes.items.map((node) => String(numericID(node.id)))
+  }
+  const selected = req.ids
+  if (
+    req.scope !== 'selected' ||
+    !Array.isArray(selected) ||
+    !selected.length ||
+    selected.some((id) => !Number.isSafeInteger(id) || id <= 0 || !all.some((candidate) => numericID(candidate) === id))
+  ) {
+    throw new Error('invalid latency scope or ids')
+  }
+  return Array.from(new Set(selected)).map(String)
 }
 
 function updateMockLatencies(body: unknown) {
-  const testedAt = new Date().toISOString()
+  const testedAt = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString()
 
   const results = requestedMockLatencyNodeIds(body).map((id): MockLatencyResult => {
     const seed = Array.from(id).reduce((sum, char) => sum + char.charCodeAt(0), 0)
     return {
       id,
       latencyMs: 28 + (seed % 86),
+      familyResults: [
+        { family: 'ipv4', probeType: 'tcp', testedAt, status: 'ok', alive: true, latencyMs: 28 + (seed % 86) },
+        { family: 'ipv6', probeType: 'tcp', testedAt, status: 'not_applicable', alive: false },
+      ],
       alive: true,
       testedAt,
       message: 'mock',
@@ -1416,11 +1574,40 @@ function updateMockLatencies(body: unknown) {
 }
 
 function updateMockLatencyJob(body: unknown) {
+  const req = body as {
+    client_request_id?: string
+    source_job_id?: string
+    scope?: string
+    ids?: number[]
+    group_id?: number
+    subscription_id?: number
+  }
+  const key = req?.client_request_id
+  if (!key || !key.trim()) throw new Error('client_request_id required')
+  const digest = JSON.stringify([
+    req.scope,
+    req.source_job_id,
+    req.group_id,
+    req.subscription_id,
+    req.ids && [...new Set(req.ids)].sort(),
+  ])
+  const existing = mockRequests.get(key)
+  if (existing) {
+    if (existing.digest !== digest) throw new Error('request_id_conflict')
+    return { items: [], admission: 'existing', job: existing.job }
+  }
   const queuedAt = new Date().toISOString()
+  if (req.source_job_id) throw new Error('no matching failed or unfinished members')
   const items = updateMockLatencies(body)
+  if (!items.length) throw new Error('empty target')
   mockLatencyJob = {
+    job_id: String(mockNextLatencyJobID),
+    snapshot_seq: 4,
+    saved: items.length,
+    unfinished_ids: [],
+    failed_ids: [],
     id: mockNextLatencyJobID++,
-    status: 'finished',
+    status: 'completed',
     total: items.length,
     completed: items.length,
     succeeded: items.filter((item) => item.alive).length,
@@ -1430,7 +1617,8 @@ function updateMockLatencyJob(body: unknown) {
     finishedAt: new Date().toISOString(),
     message: 'mock manual latency probe finished',
   }
-  return { items, admission: 'started', job: mockLatencyJob }
+  mockRequests.set(key, { digest, job: mockLatencyJob })
+  return { items, ttl_sec: 1800, server_now: Math.floor(Date.now() / 1000), admission: 'started', job: mockLatencyJob }
 }
 
 export { isMockMode, MOCK_DEFAULT_IDS }

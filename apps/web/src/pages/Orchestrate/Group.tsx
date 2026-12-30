@@ -13,14 +13,12 @@ import type { DraggingResource } from '~/constants'
 import { Draggable, Droppable } from '@hello-pangea/dnd'
 import { useStore } from '@nanostores/react'
 
-import { Settings2, Table2 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Gauge, Settings2, Table2 } from 'lucide-react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   useGroupAddNodesMutation,
-  useGroupAddSubscriptionsMutation,
   useGroupDelNodesMutation,
-  useGroupDelSubscriptionsMutation,
   useGroupReplaceNodesMutation,
   useGroupsQuery,
   useNodesQuery,
@@ -42,7 +40,7 @@ import { useDisclosure } from '~/hooks'
 import { cn } from '~/lib/utils'
 import { appStateAtom, defaultResourcesAtom } from '~/store'
 import { getInstantDropStyle } from '~/utils'
-import { formatNodeLatencyCardLabel, getNodeLatencyCardTone } from '~/utils/node_display'
+import { cardLatency, getNodeLatencyCardTone } from '~/utils/node_display'
 import { reconcileSortOrder } from '~/utils/sort_order'
 
 const GROUP_DROPPABLE_ID = 'group-list'
@@ -55,14 +53,16 @@ interface NodePickerCandidate {
 export function GroupResource({
   highlight,
   draggingResource,
-  dragDestinationDroppableId,
-  hoveredGroupId,
+  expandedGroupIds,
+  setGroupExpanded,
   nodeLatencies,
+  onProbe,
 }: {
   highlight?: boolean
   draggingResource?: DraggingResource | null
-  dragDestinationDroppableId?: string | null
-  hoveredGroupId?: string | null
+  expandedGroupIds: ReadonlySet<string>
+  setGroupExpanded: (groupId: string, expanded: boolean) => void
+  onProbe?: (id: string) => void
   nodeLatencies?: Record<string, NodeLatencyProbeResult>
 }) {
   const { t } = useTranslation()
@@ -77,15 +77,13 @@ export function GroupResource({
   const removeGroupMutation = useRemoveGroupMutation()
   const renameGroupMutation = useRenameGroupMutation()
   const groupAddNodesMutation = useGroupAddNodesMutation()
-  const groupAddSubscriptionsMutation = useGroupAddSubscriptionsMutation()
   const groupDelNodesMutation = useGroupDelNodesMutation()
-  const groupDelSubscriptionsMutation = useGroupDelSubscriptionsMutation()
+  const [removeId, setRemoveId] = useState<string>()
   const groupReplaceNodesMutation = useGroupReplaceNodesMutation()
   const updateGroupFormModalRef = useRef<GroupFormModalRef>(null)
   const { data: subscriptionsQuery } = useSubscriptionsQuery()
   const [addingNodesGroupId, setAddingNodesGroupId] = useState<string | null>(null)
   const [addingSubscriptionsGroupId, setAddingSubscriptionsGroupId] = useState<string | null>(null)
-  const [expandedGroupIds, setExpandedGroupIds] = useState<Set<string>>(() => new Set())
 
   // Determine which accordion sections should be auto-expanded based on drag type
   const autoExpandValue = useMemo(() => {
@@ -112,37 +110,6 @@ export function GroupResource({
     [subscriptionsQuery?.subscriptions],
   )
   const groupSortOrder = appState.groupSortableKeys as string[]
-
-  const setGroupExpanded = useCallback((groupId: string, expanded: boolean) => {
-    setExpandedGroupIds((current) => {
-      const isExpanded = current.has(groupId)
-      if (isExpanded === expanded) return current
-
-      const next = new Set(current)
-      if (expanded) {
-        next.add(groupId)
-      } else {
-        next.delete(groupId)
-      }
-      return next
-    })
-  }, [])
-
-  useEffect(() => {
-    if (!dragDestinationDroppableId) return
-
-    if (dragDestinationDroppableId.endsWith('-nodes')) {
-      setGroupExpanded(dragDestinationDroppableId.replace('-nodes', ''), true)
-    } else if (dragDestinationDroppableId.endsWith('-subscriptions')) {
-      setGroupExpanded(dragDestinationDroppableId.replace('-subscriptions', ''), true)
-    }
-  }, [dragDestinationDroppableId, setGroupExpanded])
-
-  useEffect(() => {
-    if (hoveredGroupId) {
-      setGroupExpanded(hoveredGroupId, true)
-    }
-  }, [hoveredGroupId, setGroupExpanded])
 
   const addingNodesGroup = useMemo(
     () => groups.find((group) => group.id === addingNodesGroupId) || null,
@@ -183,10 +150,8 @@ export function GroupResource({
       const title = node.tag || node.name || node.address || node.id
       const description = [node.name && node.name !== title ? node.name : '', node.address].filter(Boolean).join(' · ')
       const latencyResult = nodeLatencies?.[node.id]
-      const latency = formatNodeLatencyCardLabel(latencyResult, t('latency.unavailable'))
-      const latencyCardTone = getNodeLatencyCardTone(latencyResult)
-      const latencyTone: GroupPickerItem['latencyTone'] =
-        latencyCardTone === 'success' ? 'primary' : latencyCardTone === 'failure' ? 'destructive' : 'default'
+      const latency = cardLatency(latencyResult, t)
+      const latencyTone = getNodeLatencyCardTone(latencyResult)
 
       return {
         id: node.id,
@@ -218,26 +183,21 @@ export function GroupResource({
   const addableSubscriptionItems = useMemo<GroupPickerItem[]>(() => {
     if (!addingSubscriptionsGroup) return []
 
-    const existingSubscriptionIds = new Set(
-      addingSubscriptionsGroup.subscriptions.map((subscriptionBinding) => subscriptionBinding.subscription.id),
-    )
+    return subscriptions.map((subscription) => {
+      const title = subscription.tag || subscription.link
+      const description = subscription.tag && subscription.tag !== subscription.link ? subscription.link : undefined
 
-    return subscriptions
-      .filter((subscription) => !existingSubscriptionIds.has(subscription.id))
-      .map((subscription) => {
-        const title = subscription.tag || subscription.link
-        const description = subscription.tag && subscription.tag !== subscription.link ? subscription.link : undefined
-
-        return {
-          id: subscription.id,
-          title,
-          description,
-          meta: `${subscription.nodes.items.length} ${t('node')}`,
-          keywords: [subscription.tag, subscription.link, subscription.status, subscription.info].filter(
-            Boolean,
-          ) as string[],
-        }
-      })
+      return {
+        id: subscription.id,
+        title,
+        description,
+        meta: `${subscription.nodes.items.length} ${t('node')}`,
+        protocols: [...new Set(subscription.nodes.items.map((n) => n.protocol.toLowerCase()))],
+        keywords: [subscription.tag, subscription.link, subscription.status, subscription.info].filter(
+          Boolean,
+        ) as string[],
+      }
+    })
   }, [addingSubscriptionsGroup, subscriptions, t])
 
   const sortedGroupIds = useMemo(() => {
@@ -255,6 +215,8 @@ export function GroupResource({
     name,
     policy,
     groupNodes,
+    followSubscriptionUpdates,
+    version,
     groupSubscriptions,
     dragHandleProps,
     snapshot,
@@ -262,6 +224,8 @@ export function GroupResource({
     groupId: string
     name: string
     policy: Policy
+    followSubscriptionUpdates?: boolean
+    version: number
     groupNodes: GroupResourceView['nodes']
     groupSubscriptions: GroupSubscriptionResource[]
     dragHandleProps?: DraggableProvidedDragHandleProps | null
@@ -275,6 +239,8 @@ export function GroupResource({
           <>
             <span className="rounded bg-secondary px-2 py-0.5 text-[11px] font-medium text-foreground/80">
               {policy}
+              {policy === Policy.Fixed &&
+                (followSubscriptionUpdates ? t('groupPicker.followBadge') : t('groupPicker.strictBadge'))}
             </span>
           </>
         }
@@ -284,27 +250,45 @@ export function GroupResource({
         onRemove={() => removeGroupMutation.mutate({ id: groupId, defaultGroupID })}
         onRename={(newName) => renameGroupMutation.mutate({ id: groupId, name: newName })}
         actions={
-          <SimpleTooltip label={t('actions.settings')}>
-            <Button
-              variant="ghost"
-              size="xs"
-              onClick={() => {
-                updateGroupFormModalRef.current?.setEditingID(groupId)
+          <>
+            <SimpleTooltip label={t('latency.group')}>
+              <Button
+                size="xs"
+                variant="ghost"
+                aria-label={t('latency.group')}
+                disabled={!onProbe}
+                className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
+                onClick={() => onProbe?.(groupId)}
+              >
+                <Gauge className="h-4 w-4" />
+              </Button>
+            </SimpleTooltip>
+            <SimpleTooltip label={t('actions.settings')}>
+              <Button
+                variant="ghost"
+                size="xs"
+                aria-label={t('actions.settings')}
+                onClick={() => {
+                  updateGroupFormModalRef.current?.setEditingID(groupId)
 
-                updateGroupFormModalRef.current?.initOrigins({
-                  name,
-                  policy,
-                })
+                  updateGroupFormModalRef.current?.initOrigins({
+                    name,
+                    policy,
+                    version,
+                    followSubscriptionUpdates: policy === Policy.Fixed ? !!followSubscriptionUpdates : true,
+                  })
 
-                openUpdateGroupFormModal()
-              }}
-            >
-              <Settings2 className="h-4 w-4" />
-            </Button>
-          </SimpleTooltip>
+                  openUpdateGroupFormModal()
+                }}
+              >
+                <Settings2 className="h-4 w-4" />
+              </Button>
+            </SimpleTooltip>
+          </>
         }
       >
         <SortableGroupContent
+          fixed={policy === Policy.Fixed}
           groupId={groupId}
           nodes={groupNodes}
           subscriptions={groupSubscriptions}
@@ -313,22 +297,23 @@ export function GroupResource({
           collapsed={!expandedGroupIds.has(groupId)}
           onExpand={() => setGroupExpanded(groupId, true)}
           onDelNode={(nodeId) =>
-            groupDelNodesMutation.mutate({
-              id: groupId,
-              nodeIDs: [nodeId],
-            })
+            policy === Policy.Fixed
+              ? setAddingNodesGroupId(groupId)
+              : groupDelNodesMutation.mutate({
+                  id: groupId,
+                  nodeIDs: [nodeId],
+                })
           }
-          onDelSubscription={(subscriptionId) =>
-            groupDelSubscriptionsMutation.mutate({
-              id: groupId,
-              subscriptionIDs: [subscriptionId],
-            })
-          }
+          onDelSubscription={(subscriptionId) => {
+            setRemoveId(subscriptionId)
+            setAddingSubscriptionsGroupId(groupId)
+          }}
           onOpenAddNodes={() => {
             setGroupExpanded(groupId, true)
             setAddingNodesGroupId(groupId)
           }}
           onOpenAddSubscriptions={() => {
+            setRemoveId(undefined)
             setGroupExpanded(groupId, true)
             setAddingSubscriptionsGroupId(groupId)
           }}
@@ -353,7 +338,18 @@ export function GroupResource({
             className="flex max-h-[min(760px,calc(100vh-16rem))] flex-col gap-3 overflow-y-auto overscroll-contain pr-1"
           >
             {sortedGroups.map(
-              ({ id: groupId, name, policy, nodes: groupNodes, subscriptions: groupSubscriptions }, index) => (
+              (
+                {
+                  id: groupId,
+                  name,
+                  policy,
+                  version,
+                  followSubscriptionUpdates,
+                  nodes: groupNodes,
+                  subscriptions: groupSubscriptions,
+                },
+                index,
+              ) => (
                 <Draggable key={groupId} draggableId={`group-${groupId}`} index={index}>
                   {(draggableProvided, snapshot) => (
                     <div
@@ -366,6 +362,8 @@ export function GroupResource({
                         name,
                         policy,
                         groupNodes,
+                        version,
+                        followSubscriptionUpdates,
                         groupSubscriptions,
                         dragHandleProps: draggableProvided.dragHandleProps,
                         snapshot,
@@ -405,6 +403,7 @@ export function GroupResource({
               id: addingNodesGroupId,
               nodeIDs,
               expectedVersion: addingNodesGroup.version,
+              expectedInputVersion: addingNodesGroup.inputVersion,
             })
             return
           }
@@ -418,20 +417,14 @@ export function GroupResource({
 
       <GroupAddSubscriptionsModal
         opened={!!addingSubscriptionsGroupId}
+        removeId={removeId}
         onClose={() => setAddingSubscriptionsGroupId(null)}
         groupName={addingSubscriptionsGroup?.name || t('group')}
         items={addableSubscriptionItems}
-        loading={groupAddSubscriptionsMutation.isPending}
+        group={addingSubscriptionsGroup}
         resetKey={addingSubscriptionsGroupId || ''}
-        onSubmit={async ({ ids: subscriptionIDs, nameFilterRegex }) => {
-          if (!addingSubscriptionsGroupId) return
-
-          await groupAddSubscriptionsMutation.mutateAsync({
-            id: addingSubscriptionsGroupId,
-            subscriptionIDs,
-            nameFilterRegex,
-          })
-        }}
+        title={t('groupPicker.editSubscriptionsTitle', { name: addingSubscriptionsGroup?.name ?? '' })}
+        submitLabel={t('groupPicker.saveSubscriptionSelection')}
       />
     </Section>
   )

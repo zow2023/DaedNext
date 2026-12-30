@@ -5,7 +5,7 @@ import { ArrowUpRight, ChevronRight } from 'lucide-react'
 import { useCallback, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Outlet, useNavigate, useSearchParams } from 'react-router-dom'
-import { useGeneralStateQuery, useNodesQuery } from '~/apis'
+import { isNodeLatencyJobActive, useGeneralStateQuery, useNodeLatencyJobQuery, useNodesQuery } from '~/apis'
 import { BrandMark } from '~/components/BrandMark'
 import { HeaderWithActions } from '~/components/Header'
 import {
@@ -53,13 +53,17 @@ export function MainLayout() {
   const initializedRuntimeKeyRef = useRef<string | null>(null)
   const { data: generalStateQuery } = useGeneralStateQuery()
   const { data: nodesQuery } = useNodesQuery()
+  // Observe the workspace job cache without polling or opening a second stream.
+  const { data: latency } = useNodeLatencyJobQuery(0, false)
+  const activeJob = isNodeLatencyJobActive(latency?.job) ? latency?.job : null
   const panel = searchParams.get('panel')
   const activeItem = SHELL_NAV_ITEMS.find((item) => item.key === panel) ?? SHELL_NAV_ITEMS[0]
   const activeSection = activeItem.key
   const counts = generalStateQuery?.general.counts
   const running = generalStateQuery?.general.dae.running
   const daemonVersion = formatDaemonVersion(generalStateQuery?.general.dae.version)
-  const navCounts: Partial<Record<OrchestrateSectionKey, number>> = {
+  const navCounts: Partial<Record<OrchestrateSectionKey, number | string>> = {
+    diagnostics: activeJob ? `${activeJob.completed}/${activeJob.total}` : undefined,
     config: counts?.configs,
     dns: counts?.dns,
     routing: counts?.routings,
@@ -197,7 +201,9 @@ export function MainLayout() {
             <div className="mx-auto w-full max-w-[1600px] px-4 pb-24 pt-6 sm:px-7 lg:px-9 lg:pb-10 lg:pt-8">
               <div className="workspace-heading">
                 <div>
-                  <h1 className="text-2xl font-semibold tracking-tight sm:text-[30px]">{t(activeItem.labelKey)}</h1>
+                  <h1 className="text-2xl font-semibold tracking-tight sm:text-[30px]">
+                    {t(activeSection === 'diagnostics' ? 'latency.panel' : activeItem.labelKey)}
+                  </h1>
                   {activeSection !== 'overview' && (
                     <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
                       {t(`design.descriptions.${activeSection}`)}
@@ -205,10 +211,16 @@ export function MainLayout() {
                   )}
                 </div>
                 {activeSection === 'overview' && (
-                  <button type="button" className="console-shortcut" onClick={() => openSection('routing')}>
-                    {t('design.viewRouting')}
-                    <ArrowUpRight className="h-4 w-4" />
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" className="console-shortcut" onClick={() => openSection('diagnostics')}>
+                      {t('latency.panel')}
+                      <ArrowUpRight className="h-4 w-4" />
+                    </button>
+                    <button type="button" className="console-shortcut" onClick={() => openSection('routing')}>
+                      {t('design.viewRouting')}
+                      <ArrowUpRight className="h-4 w-4" />
+                    </button>
+                  </div>
                 )}
               </div>
               <Outlet />

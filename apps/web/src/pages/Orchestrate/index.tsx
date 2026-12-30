@@ -28,6 +28,8 @@ import {
   useSubscriptionsSummaryQuery,
 } from '~/apis'
 import { webQueryKeys } from '~/apis/query_cache'
+import { mergeLatencySnapshot } from '~/apis/resources/latency_result'
+import { PoolStatus } from '~/components/PoolStatus'
 import { DraggableResourceType, ORCHESTRATE_SECTION_IDS, QUERY_KEY_NODE_LATENCY } from '~/constants'
 import {
   usePersistentGroupSortOrders,
@@ -38,6 +40,8 @@ import { appStateAtom } from '~/store'
 import { deriveTime } from '~/utils'
 import { reconcileSortOrder } from '~/utils/sort_order'
 import { GroupResourceEditor } from './GroupResourceEditor'
+import { LatencyConflict, LatencyPanel, useRankedLatencies } from './LatencyPanel'
+import { derivePoolStatus } from './pool_status'
 import { useManualLatencyJob } from './useManualLatencyJob'
 import { useOrchestrateDrag } from './useOrchestrateDrag'
 import { WorkspaceSummaryCards } from './WorkspaceSummaryCards'
@@ -75,6 +79,7 @@ export function OrchestratePage() {
     const panel = searchParams.get('panel')
     if (!panel || panel === 'overview') return null
     if (
+      panel === 'diagnostics' ||
       panel === 'config' ||
       panel === 'log' ||
       panel === 'dns' ||
@@ -110,10 +115,6 @@ export function OrchestratePage() {
   const { data: groupsQuery } = useGroupsQuery(fullGroupQueryEnabled)
   const { data: subscriptionSummariesQuery } = useSubscriptionsSummaryQuery()
   const { data: subscriptionsQuery } = useSubscriptionsQuery(fullSubscriptionQueryEnabled)
-
-  const [manualLatencyProbeOverrides, setManualLatencyProbeOverrides] = useState<
-    Record<string, NodeLatencyProbeResult>
-  >({})
 
   // Use persistent store for sort order
   const appState = useStore(appStateAtom)
@@ -206,21 +207,20 @@ export function OrchestratePage() {
     }
   }, [nodeLatenciesEnabled, startupDataReady])
 
-  const latencyVisible = !activeWorkspacePanel || ['node', 'group', 'subscription'].includes(activeWorkspacePanel)
+  const latencyVisible =
+    !activeWorkspacePanel || ['node', 'group', 'subscription', 'diagnostics'].includes(activeWorkspacePanel)
   const nodeLatenciesQuery = useNodeLatenciesQuery(nodeLatencyRefetchIntervalMs, nodeLatenciesEnabled && latencyVisible)
-  const canonicalLatencies = useMemo(() => {
-    const byId: Record<string, NodeLatencyProbeResult> = Object.create(null)
-    for (const result of nodeLatenciesQuery.data ?? []) {
-      byId[result.id] = result
-    }
-    return byId
-  }, [nodeLatenciesQuery.data])
-  const nodeLatencies = useMemo(
-    () =>
-      Object.keys(manualLatencyProbeOverrides).length === 0
-        ? canonicalLatencies
-        : { ...canonicalLatencies, ...manualLatencyProbeOverrides },
-    [canonicalLatencies, manualLatencyProbeOverrides],
+  const { rows: nodeLatencies, now } = useRankedLatencies(nodeLatenciesQuery.data)
+  const diagnosticNodes = useMemo(
+    () => [
+      ...new Map(
+        [...nodes, ...subscriptionBackedNodes, ...subscriptions.flatMap((sub) => sub.nodes.items)].map((n) => [
+          n.id,
+          n,
+        ]),
+      ).values(),
+    ],
+    [nodes, subscriptions, subscriptionBackedNodes],
   )
   const lastLatencyProbeAt = useMemo(() => {
     let latestTestedAt: string | null = null
@@ -269,17 +269,9 @@ export function OrchestratePage() {
 
   const mergeNodeLatencyResults = useCallback(
     (results: NodeLatencyProbeResult[]) => {
-      setManualLatencyProbeOverrides((previousResults) => {
-        const nextResults = { ...previousResults }
-        for (const result of results) {
-          nextResults[result.id] = result
-        }
-        return nextResults
-      })
-
       queryClient.setQueryData<NodeLatencyProbeResult[]>(QUERY_KEY_NODE_LATENCY, (previousResults = []) => {
         const resultMap = new Map(previousResults.map((result) => [result.id, result]))
-        for (const result of results) {
+        for (const result of mergeLatencySnapshot(previousResults, results)) {
           resultMap.set(result.id, result)
         }
         return Array.from(resultMap.values())
@@ -337,47 +329,17 @@ export function OrchestratePage() {
     return Array.from(nodeIDs)
   }, [sortedNodes, sortedSubscriptions, subscriptionBackedNodes])
   const latencyProbeFallbackTotal = Math.max(allLatencyProbeNodeIds.length, totalNodeCount)
-  const {
-    cancel: cancelManualLatencyProbe,
-    cancelling: cancellingManualLatencyProbe,
-    progress: manualLatencyProbeProgress,
-    start: testAllNodeLatencies,
-  } = useManualLatencyJob({
+  const probe = useManualLatencyJob({
     fallbackTotal: latencyProbeFallbackTotal,
     onProbeResults: mergeNodeLatencyResults,
     onTerminal: refreshLatencyDependentViews,
   })
-
-  useEffect(() => {
-    setManualLatencyProbeOverrides((previousResults) => {
-      const entries = Object.entries(previousResults)
-      if (entries.length === 0) return previousResults
-      const visibleNodeIdSet = new Set(allLatencyProbeNodeIds)
-      let changed = false
-      const nextResults: Record<string, NodeLatencyProbeResult> = {}
-
-      for (const [id, result] of entries) {
-        if (!visibleNodeIdSet.has(id)) {
-          changed = true
-          continue
-        }
-
-        const canonicalResult = canonicalLatencies[id]
-        if (canonicalResult && canonicalResult.testedAt && result.testedAt) {
-          const canonicalTime = Date.parse(canonicalResult.testedAt)
-          const overrideTime = Date.parse(result.testedAt)
-          if (!Number.isNaN(canonicalTime) && !Number.isNaN(overrideTime) && canonicalTime >= overrideTime) {
-            changed = true
-            continue
-          }
-        }
-
-        nextResults[id] = result
-      }
-
-      return changed ? nextResults : previousResults
-    })
-  }, [allLatencyProbeNodeIds, canonicalLatencies])
+  const {
+    cancel: cancelManualLatencyProbe,
+    cancelling: cancellingManualLatencyProbe,
+    progress: manualLatencyProbeProgress,
+  } = probe
+  const testAllNodeLatencies = () => probe.start()
 
   const sortedGroupSummaryIds = groupSortOrder
 
@@ -399,7 +361,7 @@ export function OrchestratePage() {
     return sortedGroupIds.map((id) => groupMap.get(id)).filter(Boolean) as typeof groups
   }, [groups, sortedGroupIds])
 
-  const { draggingResource, dragDestinationDroppableId, hoveredGroupId, onDragStart, onDragUpdate, onDragEnd } =
+  const { draggingResource, expandedGroupIds, setGroupExpanded, onDragStart, onDragUpdate, onDragEnd } =
     useOrchestrateDrag({
       groupsQuery,
       sortedNodeIds,
@@ -408,7 +370,7 @@ export function OrchestratePage() {
     })
 
   const openWorkspacePanel = useCallback(
-    (panel: 'config' | 'dns' | 'routing' | 'group' | 'node' | 'subscription') => {
+    (panel: 'diagnostics' | 'config' | 'dns' | 'routing' | 'group' | 'node' | 'subscription') => {
       const nextSearchParams = new URLSearchParams(searchParams)
       nextSearchParams.set('panel', panel)
       setSearchParams(nextSearchParams)
@@ -427,6 +389,12 @@ export function OrchestratePage() {
     setSummaryEditingGroupId(null)
   }, [])
 
+  const daemon = generalStateQuery?.general.dae
+  const { blocked, problems, configStatus } = useMemo(
+    () => derivePoolStatus(daemon, sortedGroupSummaries),
+    [daemon, sortedGroupSummaries],
+  )
+
   const openConfigPanel = useCallback(() => openWorkspacePanel('config'), [openWorkspacePanel])
   const openGroupPanel = useCallback(() => openWorkspacePanel('group'), [openWorkspacePanel])
   const openNodePanel = useCallback(() => openWorkspacePanel('node'), [openWorkspacePanel])
@@ -434,13 +402,31 @@ export function OrchestratePage() {
 
   return (
     <div className="flex flex-col gap-4 lg:gap-5">
+      <LatencyConflict probe={probe} onView={() => openWorkspacePanel('diagnostics')} />
+      {activeWorkspacePanel === 'diagnostics' && (
+        <LatencyPanel
+          nodes={diagnosticNodes}
+          groups={groupSummaries}
+          subscriptions={subscriptionSummaries}
+          results={nodeLatencies}
+          now={now}
+          probe={probe}
+        />
+      )}
+      {(!activeWorkspacePanel || activeWorkspacePanel === 'group' || activeWorkspacePanel === 'subscription') && (
+        <PoolStatus blocked={blocked} problems={problems} groups={sortedGroupSummaries} onEdit={openSummaryGroupEdit} />
+      )}
       {activeWorkspacePanel === 'log' ? (
         <section
           id={ORCHESTRATE_SECTION_IDS.log}
           className="h-[calc(100dvh-9rem)] min-h-[28rem] sm:h-[calc(100dvh-7.75rem)] sm:min-h-[32rem]"
         >
           <Suspense fallback={<PanelLoadingFallback />}>
-            <LogResourcePanel />
+            <LogResourcePanel
+              nodes={nodes}
+              subscriptionNodes={subscriptionBackedNodes}
+              subscriptions={subscriptionSummaries}
+            />
           </Suspense>
         </section>
       ) : !activeWorkspacePanel ? (
@@ -448,6 +434,7 @@ export function OrchestratePage() {
           <section id={ORCHESTRATE_SECTION_IDS.overview} className="scroll-mt-28">
             <Suspense fallback={<PanelLoadingFallback />}>
               <TrafficOverviewIsland
+                configStatus={configStatus}
                 nodeCount={manualNodeCount}
                 subscriptionCount={generalStateQuery?.general.counts.subscriptions ?? subscriptionSummaries.length}
                 minLatencyMs={minLatencyMs}
@@ -492,7 +479,7 @@ export function OrchestratePage() {
         nodeLatencies={nodeLatencies}
       />
 
-      {activeWorkspacePanel && activeWorkspacePanel !== 'log' && (
+      {activeWorkspacePanel && activeWorkspacePanel !== 'log' && activeWorkspacePanel !== 'diagnostics' && (
         <section key={activeWorkspacePanel} className="workspace-panel min-w-0" aria-label={activeWorkspacePanel}>
           <Suspense fallback={<PanelLoadingFallback />}>
             {activeWorkspacePanel === 'config' && <ConfigPanel />}
@@ -501,10 +488,11 @@ export function OrchestratePage() {
             {activeWorkspacePanel === 'group' && (
               <LazyDragDropContext onDragStart={onDragStart} onDragUpdate={onDragUpdate} onDragEnd={onDragEnd}>
                 <GroupResourcePanel
+                  onProbe={manualLatencyProbeProgress ? undefined : (id) => void probe.start({ scope: 'group', id })}
                   highlight={!!draggingResource}
                   draggingResource={draggingResource}
-                  dragDestinationDroppableId={dragDestinationDroppableId}
-                  hoveredGroupId={hoveredGroupId}
+                  expandedGroupIds={expandedGroupIds}
+                  setGroupExpanded={setGroupExpanded}
                   nodeLatencies={nodeLatencies}
                 />
               </LazyDragDropContext>
@@ -512,6 +500,9 @@ export function OrchestratePage() {
             {activeWorkspacePanel === 'node' && (
               <LazyDragDropContext onDragStart={onDragStart} onDragUpdate={onDragUpdate} onDragEnd={onDragEnd}>
                 <NodeResourcePanel
+                  onProbe={
+                    manualLatencyProbeProgress ? undefined : (id) => void probe.start({ scope: 'selected', ids: [id] })
+                  }
                   sortedNodes={sortedNodes}
                   highlight={draggingResource?.type === DraggableResourceType.groupNode}
                   nodeLatencies={nodeLatencies}
@@ -521,6 +512,9 @@ export function OrchestratePage() {
             {activeWorkspacePanel === 'subscription' && (
               <LazyDragDropContext onDragStart={onDragStart} onDragUpdate={onDragUpdate} onDragEnd={onDragEnd}>
                 <SubscriptionResourcePanel
+                  onProbe={
+                    manualLatencyProbeProgress ? undefined : (id) => void probe.start({ scope: 'subscription', id })
+                  }
                   sortedSubscriptions={sortedSubscriptions}
                   nodeLatencies={nodeLatencies}
                   testingLatencies={manualLatencyProbeProgress !== null}

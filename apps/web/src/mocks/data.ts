@@ -10,6 +10,7 @@
 import type {
   ConfigListView,
   CurrentUserView,
+  DNSCacheOverview,
   DNSListView,
   GeneralStateView,
   GroupListView,
@@ -37,6 +38,7 @@ export const mockGeneral: GeneralStateView = {
     dae: {
       running: true,
       modified: false,
+      runtimeRevision: { desiredMatchesActive: true, activationIdentityConsistent: true },
       version: 'v0.8.0',
       residentRuntimeProfile: { name: 'balanced', environmentOverride: false },
       netnsLinkMode: 'netkit',
@@ -90,6 +92,7 @@ interface MockRuntimeOverviewSample {
 }
 
 interface MockRuntimeOverviewResponse {
+  dnsCache: DNSCacheOverview
   updatedAt: string
   uploadRate: string
   downloadRate: string
@@ -169,6 +172,14 @@ export function getMockRuntimeOverview(windowSec = 60, maxPoints = 240): MockRun
     rssBytes: String(Math.round(96.2 * 1024 ** 2)),
     heapLiveBytes: String(Math.round(31.4 * 1024 ** 2)),
     goroutines: 42,
+    dnsCache: {
+      entries: 412,
+      entryLimit: 16384,
+      firstHits: 751,
+      firstMisses: 249,
+      capacityEvictions: 18,
+      upstreamExchanges: 1253,
+    },
     runtime: {
       running: true,
       state: 'running',

@@ -286,11 +286,15 @@ function groupSignature(bundle: DAEBundle, item: DAEBundleGroup) {
         return ak.localeCompare(bk)
       },
     ),
+    followSubscriptionUpdates: item.followSubscriptionUpdates ?? false,
+    scope: item.subscriptionScope ?? 'selected',
+    nodeFilter: item.nodeFilter ?? null,
+    excluded: item.excludedSubscriptionIds ?? [],
     nodeLabels: item.nodeIds.map((id) => nodes.get(id) ?? `#${id}`).sort((a, b) => a.localeCompare(b)),
     subscriptionBindings: item.subscriptionBindings
       .map((binding) => ({
         subscription: subs.get(binding.subscriptionId) ?? `#${binding.subscriptionId}`,
-        regex: binding.nameFilterRegex ?? null,
+        regex: binding.nameFilter ?? binding.nameFilterRegex ?? null,
       }))
       .sort((a, b) => `${a.subscription}:${a.regex ?? ''}`.localeCompare(`${b.subscription}:${b.regex ?? ''}`)),
   })
@@ -363,6 +367,7 @@ export function createBundleDiffPreview(current: DAEBundle, incoming: DAEBundle)
           useProxy: item.useProxy,
           fetchDns: item.fetchDns,
           nodeDns: item.nodeDns,
+          excludeKeywords: item.excludeKeywords,
           status: item.status,
           info: item.info,
         }),
@@ -375,6 +380,7 @@ export function createBundleDiffPreview(current: DAEBundle, incoming: DAEBundle)
           useProxy: item.useProxy,
           fetchDns: item.fetchDns,
           nodeDns: item.nodeDns,
+          excludeKeywords: item.excludeKeywords,
           status: item.status,
           info: item.info,
         }),
@@ -385,6 +391,7 @@ export function createBundleDiffPreview(current: DAEBundle, incoming: DAEBundle)
           diffField('cronEnable', currentItem.cronEnable, incomingItem.cronEnable),
           diffField('useProxy', currentItem.useProxy, incomingItem.useProxy),
           diffField('fetchDns', currentItem.fetchDns ?? null, incomingItem.fetchDns ?? null),
+          diffField('excludeKeywords', currentItem.excludeKeywords ?? null, incomingItem.excludeKeywords ?? null),
           diffField('nodeDns', currentItem.nodeDns ?? null, incomingItem.nodeDns ?? null),
           diffField('status', currentItem.status, incomingItem.status),
           diffField('info', currentItem.info, incomingItem.info),
@@ -420,12 +427,36 @@ export function createBundleDiffPreview(current: DAEBundle, incoming: DAEBundle)
       (currentItem, incomingItem) =>
         [
           diffField('policy', currentItem.policy, incomingItem.policy),
+          diffField(
+            'followSubscriptionUpdates',
+            String(currentItem.followSubscriptionUpdates ?? false),
+            String(incomingItem.followSubscriptionUpdates ?? false),
+          ),
+          diffField(
+            'subscriptionScope',
+            currentItem.subscriptionScope ?? 'selected',
+            incomingItem.subscriptionScope ?? 'selected',
+          ),
+          diffField(
+            'nodeFilter',
+            JSON.stringify(currentItem.nodeFilter ?? null),
+            JSON.stringify(incomingItem.nodeFilter ?? null),
+          ),
+          arrayDiff(
+            'excludedSubscriptionIds',
+            (currentItem.excludedSubscriptionIds ?? []).map(String),
+            (incomingItem.excludedSubscriptionIds ?? []).map(String),
+          ),
           arrayDiff('policyParams', keyValList(currentItem.policyParams), keyValList(incomingItem.policyParams)),
           arrayDiff('nodeIds', currentItem.nodeIds.map(String), incomingItem.nodeIds.map(String)),
           arrayDiff(
             'subscriptionBindings',
-            currentItem.subscriptionBindings.map((item) => `${item.subscriptionId}:${item.nameFilterRegex ?? ''}`),
-            incomingItem.subscriptionBindings.map((item) => `${item.subscriptionId}:${item.nameFilterRegex ?? ''}`),
+            currentItem.subscriptionBindings.map(
+              (item) => `${item.subscriptionId}:${JSON.stringify(item.nameFilter ?? item.nameFilterRegex ?? '')}`,
+            ),
+            incomingItem.subscriptionBindings.map(
+              (item) => `${item.subscriptionId}:${JSON.stringify(item.nameFilter ?? item.nameFilterRegex ?? '')}`,
+            ),
           ),
         ].filter((item): item is string => Boolean(item)),
     ),

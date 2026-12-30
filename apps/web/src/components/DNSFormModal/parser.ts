@@ -1,4 +1,7 @@
+import type { DomainTTL } from './domainTTL'
 import type { DNSConfig, DNSPreservedLines, ResolverGroup, RoutingRule, Upstream } from './types'
+import { validDomain, validSeconds } from './domainTTL'
+import { ecsBlock, parseECS, parseRoute, requestTarget } from './ecs'
 import { parseResolverGroup, resolverExpression } from './resolvers'
 
 const NAMED_ENTRY_RE = /([\w.-]+):\s*(?:'([^']*)'|"([^"]*)"|([^\s'"]+))(?:\s+|$)/gy
@@ -245,7 +248,16 @@ function parseCacheDurationDirective(setting: string, value: string): number {
   throw new Error(`${setting} must be a whole number of seconds between 0 and ${MAX_DNS_CACHE_SECONDS}`)
 }
 
-type DNSRemainder = Pick<DNSConfig, 'bootstrap' | 'cacheTtl' | 'staleRetention' | 'others'>
+type DNSRemainder = Pick<
+  DNSConfig,
+  'ipPreference' | 'bootstrap' | 'cacheSize' | 'cacheTtl' | 'staleRetention' | 'others'
+>
+
+export function validCacheSize(raw: string) {
+  return DECIMAL_SECONDS_RE.test(raw) && (Number(raw) === 0 || (Number(raw) >= 256 && Number(raw) <= 262144))
+}
+
+export class InvalidCacheSize extends Error {}
 
 export class InvalidBootstrapDirective extends Error {
   constructor(readonly reason: 'bootstrapInvalid' | 'bootstrapQuoteIPv6') {
@@ -269,13 +281,31 @@ function parseDNSRemainder(source: string): DNSRemainder {
     const [token] = tokens[index]
     if (token === '{') depth++
     if (token === '}') depth--
-    if (depth !== 0 || (token !== 'cache_ttl' && token !== 'stale_retention' && token !== 'bootstrap')) continue
+    if (
+      depth !== 0 ||
+      (token !== 'cache_size' &&
+        token !== 'cache_ttl' &&
+        token !== 'stale_retention' &&
+        token !== 'bootstrap' &&
+        token !== 'ipversion_prefer')
+    )
+      continue
 
     if (tokens[index + 1]?.[0] !== ':') continue
     const start = tokens[index].index
     index += 2
     const value = tokens[index]
-    if (token === 'bootstrap') {
+    if (token === 'cache_size') {
+      const raw = value?.[0].replace(QUOTED_VALUE_RE, '$2')
+      if (parsed.cacheSize !== undefined || !raw || !validCacheSize(raw))
+        throw new InvalidCacheSize('Expected a single cache_size of 0 or 256–262144')
+      parsed.cacheSize = Number(raw)
+    } else if (token === 'ipversion_prefer') {
+      const raw = value?.[0].replace(QUOTED_VALUE_RE, '$2')
+      if (parsed.ipPreference !== undefined || (raw !== '0' && raw !== '4' && raw !== '6'))
+        throw new Error('Invalid ipversion_prefer')
+      parsed.ipPreference = raw
+    } else if (token === 'bootstrap') {
       if (!value || parsed.bootstrap !== undefined) {
         throw new InvalidBootstrapDirective('bootstrapInvalid')
       }
@@ -296,6 +326,30 @@ function parseDNSRemainder(source: string): DNSRemainder {
 
   parsed.others = (parsed.others + source.slice(keptFrom)).trim()
   return parsed
+}
+
+function parseFixedTTL(source: string) {
+  const start = findBlockStart(source, 'fixed_domain_ttl')
+  const block = extractBlock(source, 'fixed_domain_ttl')
+  if (!start || !block) return { source }
+  const rest = source.slice(0, start.blockStart) + source.slice(start.blockStart + block.full.length)
+  const rows: DomainTTL[] = []
+  const comments: string[] = []
+  // Never partially consume a block: leave unfamiliar syntax intact in advanced mode.
+  if (findBlockStart(rest, 'fixed_domain_ttl')) return { source, rawDomainTTLs: true }
+  for (const line of block.inner.split('\n')) {
+    const { code, comment } = splitInlineComment(line)
+    if (comment) comments.push(comment)
+    const tokens = directiveTokens(code)
+    for (let i = 0; i < tokens.length; i += 3) {
+      const domain = tokens[i][0]
+      const seconds = tokens[i + 2]?.[0].replace(QUOTED_VALUE_RE, '$2')
+      if (!validDomain(domain) || tokens[i + 1]?.[0] !== ':' || !seconds || !validSeconds(seconds))
+        return { source, rawDomainTTLs: true }
+      rows.push({ domain, seconds, id: generateId() })
+    }
+  }
+  return { source: rest, domainTTLs: rows, domainTTLComments: comments }
 }
 
 export function parseDNSConfig(config: string): DNSConfig {
@@ -330,6 +384,21 @@ export function parseDNSConfig(config: string): DNSConfig {
     others = others.replace(upstreamBlock.full, '')
   }
 
+  const ecs = extractBlock(others, 'ecs')
+  let settings: DNSConfig['ecs']
+  if (ecs) {
+    const start = findBlockStart(others, 'ecs')!.blockStart
+    others = others.slice(0, start) + others.slice(start + ecs.full.length)
+    if (extractBlock(others, 'ecs')) throw new Error('Duplicate ECS block')
+    const entries = new Map<string, string>()
+    const comments: string[] = []
+    parseNamedBlock(ecs.inner, comments, (key, value) => {
+      if (entries.has(key)) throw new Error('Duplicate ECS field')
+      entries.set(key, value)
+    })
+    settings = parseECS(entries, comments, upstreams)
+  }
+
   const resolverBlock = extractBlock(content, 'resolver')
   if (resolverBlock) {
     parseNamedBlock(resolverBlock.inner, preserved.resolver, (name, value, raw) => {
@@ -348,6 +417,7 @@ export function parseDNSConfig(config: string): DNSConfig {
 
     if (requestBlock) {
       parseRoutingBlock(requestBlock.inner, requestRules, preserved.request)
+      for (const rule of requestRules) Object.assign(rule, parseRoute(rule.target))
       routingRemainder = routingRemainder.replace(requestBlock.full, '')
     }
     if (responseBlock) {
@@ -359,12 +429,15 @@ export function parseDNSConfig(config: string): DNSConfig {
     others = others.replace(routingBlock.full, '')
   }
 
+  const { source, ...fixed } = parseFixedTTL(others)
   return {
+    ...fixed,
     upstreams,
     resolvers,
     requestRules,
     responseRules,
-    ...parseDNSRemainder(others),
+    ...parseDNSRemainder(source),
+    ...(settings ? { ecs: settings } : {}),
     wrappedInDNSBlock,
     preserved,
   }
@@ -377,16 +450,25 @@ export function generateDNSConfig(config: DNSConfig): string {
   if (config.bootstrap?.trim()) {
     result += `bootstrap: '${config.bootstrap.trim()}'\n`
   }
+  if (config.cacheSize !== undefined) result += `cache_size: ${config.cacheSize}\n`
   if (config.cacheTtl !== undefined) {
     result += `cache_ttl: ${config.cacheTtl}\n`
   }
   if (config.staleRetention !== undefined) {
     result += `stale_retention: ${config.staleRetention}\n`
   }
+  if (config.ipPreference !== undefined) result += `ipversion_prefer: ${config.ipPreference}\n`
   if (result) result += '\n'
 
   if (config.others) {
     result += `${config.others.trim()}\n\n`
+  }
+
+  if (config.domainTTLs?.length || config.domainTTLComments?.length) {
+    result += 'fixed_domain_ttl {\n'
+    result += appendPreservedLines(config.domainTTLComments ?? [], '  ')
+    for (const row of config.domainTTLs ?? []) result += `  ${row.domain}: ${row.seconds}\n`
+    result += '}\n\n'
   }
 
   if (config.upstreams.length > 0 || preserved.upstream.length > 0) {
@@ -398,6 +480,7 @@ export function generateDNSConfig(config: DNSConfig): string {
     result += '}\n\n'
   }
 
+  result += ecsBlock(config)
   if (config.resolvers.length || preserved.resolver.length) {
     result += 'resolver {\n'
     result += appendPreservedLines(preserved.resolver, '  ')
@@ -416,7 +499,8 @@ export function generateDNSConfig(config: DNSConfig): string {
     if (hasRequestBlock) {
       result += '  request {\n'
       result += appendPreservedLines(preserved.request, '    ')
-      for (const rule of config.requestRules) {
+      for (const item of config.requestRules) {
+        const rule = { ...item, target: requestTarget(item) }
         result +=
           rule.matcher === 'fallback' ? `    fallback: ${rule.target}\n` : `    ${rule.matcher} -> ${rule.target}\n`
       }

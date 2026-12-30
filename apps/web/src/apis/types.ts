@@ -17,6 +17,7 @@ export interface ImportArgument {
   useProxy?: boolean
   fetchDns?: string | null
   nodeDns?: string | null
+  excludeKeywords?: string | null
 }
 
 export const RESIDENT_RUNTIME_PROFILES = ['auto', 'low-memory', 'balanced', 'high-performance'] as const
@@ -40,6 +41,7 @@ export interface GlobalInput {
   tcpCheckUrl?: string[]
   dialMode?: string
   tcpCheckHttpMethod?: string
+  tcpCheckHttpStatus?: string
   disableWaitingNetwork?: boolean
   autoConfigKernelParameter?: boolean
   tlsImplementation?: string
@@ -88,6 +90,7 @@ export interface SubscriptionResource {
   useProxy: boolean
   fetchDns?: string | null
   nodeDns?: string | null
+  excludeKeywords?: string | null
   nodeCount: number
   nodes: NodeCollection
 }
@@ -104,10 +107,25 @@ export interface SubscriptionSummaryResource {
   useProxy: boolean
   fetchDns?: string | null
   nodeDns?: string | null
+  excludeKeywords?: string | null
   nodeCount: number
 }
 
+export type NameCondition =
+  | { nameRegex: string }
+  | { protocol: string }
+  | { all: NameCondition[] }
+  | { any: NameCondition[] }
+  | { not: NameCondition }
+export interface SubscriptionNameFilter {
+  version: 1
+  include?: string
+  exclude?: string
+  protocols?: string[]
+  condition?: NameCondition
+}
 export interface GroupSubscriptionResource {
+  nameFilter?: SubscriptionNameFilter | null
   nameFilterRegex?: string | null
   matchedCount: number
   subscription: {
@@ -121,7 +139,31 @@ export interface GroupSubscriptionResource {
   matchedNodes: NodeResource[]
 }
 
-export interface GroupResource {
+export type PoolPreset = 'info_nodes' | 'high_multiplier'
+export interface PoolFilter {
+  version: 1
+  rules: Omit<SubscriptionNameFilter, 'version'>[]
+  globalExclude: { presets: PoolPreset[]; regex: string }
+}
+export interface PoolFields {
+  subscriptionScope?: 'selected' | 'all'
+  nodeFilter?: PoolFilter | null
+  excludedSubscriptionIds?: number[]
+}
+export interface FixedWarning {
+  changeId: string
+  updatedAt: string
+  changedFields: ('address' | 'port' | 'protocol' | 'auth' | 'parameters')[]
+}
+export interface PoolState extends PoolFields {
+  followSubscriptionUpdates?: boolean
+  pendingWarning?: FixedWarning | null
+  dormantSourceFilters?: DAEBundleGroupSubscription[]
+  fixedIssue?: string | null
+  referenced?: boolean
+  inputVersion?: number
+}
+export interface GroupResource extends PoolState {
   id: string
   name: string
   version: number
@@ -132,6 +174,7 @@ export interface GroupResource {
 }
 
 export interface GroupSummarySubscriptionResource {
+  nameFilter?: SubscriptionNameFilter | null
   nameFilterRegex?: string | null
   matchedCount: number
   subscription: {
@@ -145,7 +188,7 @@ export interface GroupSummarySubscriptionResource {
   sampleMatchedNodes: NodeResource[]
 }
 
-export interface GroupSummaryResource {
+export interface GroupSummaryResource extends PoolState {
   id: string
   name: string
   policy: Policy
@@ -164,6 +207,8 @@ export interface GroupSummaryResource {
   runtimeSelectedLatencyMs?: number | null
   runtimeSelectionSource?: string | null
   runtimeAliveCandidateCount?: number | null
+  runtimeTcpInitializing?: boolean | null
+  runtimeCandidateCount?: number | null
   subscriptions: GroupSummarySubscriptionResource[]
 }
 
@@ -181,6 +226,7 @@ export interface ConfigGlobal {
   fallbackResolver: string
   dialMode: string
   tcpCheckHttpMethod: string
+  tcpCheckHttpStatus?: string
   disableWaitingNetwork: boolean
   autoConfigKernelParameter: boolean
   sniffingTimeout: string
@@ -205,6 +251,18 @@ export interface ConfigResource {
 }
 
 export type GeodataKind = 'geosite' | 'geoip'
+
+export interface GeodataProgress {
+  generation: number
+  phase: 'connecting' | 'downloading' | 'validating' | 'writing' | 'done' | 'failed'
+  bytes: number
+  total?: number | null
+  changed?: boolean
+  runtimeReloadRequired?: boolean
+  reason?: 'timeout' | 'invalid' | 'transfer'
+}
+
+export type GeodataJobs = Record<GeodataKind, GeodataProgress | null>
 
 export interface GeodataResource {
   available: boolean
@@ -301,6 +359,7 @@ export interface DAEBundleSubscription {
   useProxy: boolean
   fetchDns?: string | null
   nodeDns?: string | null
+  excludeKeywords?: string | null
   status: string
   info: string
   tag?: string | null
@@ -318,10 +377,12 @@ export interface DAEBundleNode {
 
 export interface DAEBundleGroupSubscription {
   subscriptionId: number
+  nameFilter?: SubscriptionNameFilter | null
   nameFilterRegex?: string | null
 }
 
-export interface DAEBundleGroup {
+export interface DAEBundleGroup extends PoolFields {
+  followSubscriptionUpdates?: boolean
   id: number
   name: string
   policy: Policy
@@ -526,6 +587,7 @@ export interface RuntimeRevisionSection {
 }
 
 export interface RuntimeRevisionIdentity {
+  blockedGroups?: string[]
   config?: RuntimeRevisionSection | null
   dns?: RuntimeRevisionSection | null
   routing?: RuntimeRevisionSection | null
@@ -549,7 +611,17 @@ export interface RuntimeRevisionReport {
   error?: string
 }
 
+export interface DNSCacheOverview {
+  entries: number
+  entryLimit: number
+  firstHits: number
+  firstMisses: number
+  capacityEvictions: number
+  upstreamExchanges: number
+}
+
 export interface TrafficOverviewQueryData {
+  dnsCache?: DNSCacheOverview | null
   updatedAt: string
   uploadRate: number
   downloadRate: number
@@ -578,7 +650,33 @@ export interface TrafficOverviewQueryData {
   }>
 }
 
+export interface LatencyFamily {
+  error_kind?:
+    | 'timeout'
+    | 'dns_error'
+    | 'connect_error'
+    | 'tls_error'
+    | 'http_error'
+    | 'unsupported_family'
+    | 'unknown'
+    | null
+  family: 'ipv4' | 'ipv6'
+  probeType: string
+  testedAt: string
+  status: 'ok' | 'timeout' | 'failed' | 'not_applicable'
+  alive: boolean
+  latencyMs?: number | null
+  lastSuccessMs?: number | null
+  lastSuccessAt?: string | null
+}
 export interface NodeLatencyProbeResult {
+  familyResults?: LatencyFamily[]
+  ttlSec?: number
+  serverOffset?: number
+  sampledAt?: number
+  needsRetest?: boolean
+  rankFamily?: string
+  expiredLatency?: { ms: number; family: 'ipv4' | 'ipv6' }
   id: string
   latencyMs?: number | null
   alive: boolean
@@ -587,6 +685,15 @@ export interface NodeLatencyProbeResult {
 }
 
 export interface NodeLatencyJob {
+  snapshotSeq?: number
+  recovered?: boolean
+  failedIds?: string[]
+  unfinishedIds?: string[]
+  partial?: number
+  timeouts?: number
+  revision?: number
+  unfinished?: number
+  saved?: number
   id: string
   status: string
   total: number
@@ -619,6 +726,33 @@ export interface LogEntry {
   fields?: Record<string, string>
 }
 
+export interface LogSnapshot {
+  items: LogEntry[]
+  generation?: string
+  visibleCount?: number
+  earliestId?: number
+  latestId?: number
+  droppedCount?: number
+  lastExitSummary?: {
+    ts: string
+    version: string
+    stage: string
+    errorCode: string
+    opId?: string
+    reason?: string
+  } | null
+  gap?: boolean
+  nextBeforeId?: number
+}
+export interface LogRange {
+  category?: string
+  from?: number
+  to?: number
+  before_id?: number
+  generation?: string
+  snapshot_id?: number
+  earliest_id?: number
+}
 export interface LogSettings {
   maxEntries: number
   maxBytes: number

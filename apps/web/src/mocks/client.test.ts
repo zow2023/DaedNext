@@ -33,16 +33,16 @@ describe('mock API client group resource mutations', () => {
       items: Array<{ id: string; alive: boolean }>
       admission: 'started' | 'existing'
       job: { id: number; status: string; total: number; completed: number }
-    }>('/nodes/latencies')
+    }>('/nodes/latencies', { scope: 'all', client_request_id: 'mock-test' })
 
     expect(response.items.length).toBeGreaterThan(0)
     expect(response.admission).toBe('started')
-    expect(response.job.status).toBe('finished')
+    expect(response.job.status).toBe('completed')
     expect(response.job.completed).toBe(response.job.total)
 
     const jobResponse = await client.get<{ job: { id: number; status: string } | null }>('/nodes/latencies/job')
     expect(jobResponse.job?.id).toBe(response.job.id)
-    expect(jobResponse.job?.status).toBe('finished')
+    expect(jobResponse.job?.status).toBe('completed')
   })
 
   it('serves lightweight section and group summaries without full resource expansion', async () => {
@@ -174,4 +174,48 @@ describe('mock API client group resource mutations', () => {
     expect(bindingAfterRefresh?.matchedCount).toBe(1)
     expect(bindingAfterRefresh?.matchedNodes[0]?.name).toContain('Refresh')
   })
+
+  it('previews and replaces protocol and name conditions with a version check', async () => {
+    const client = new MockAPIClient('')
+    const before = await client.get<{ items: Array<{ version: number }> }>('/groups')
+    const expectedVersion = before.items[0].version
+    const nameFilter = {
+      version: 1,
+      include: '(?i)germany',
+      exclude: 'expired',
+      protocols: ['shadowsocks'],
+      condition: { all: [{ protocol: 'shadowsocks' }, { not: { nameRegex: 'Refresh' } }] },
+    }
+    const proposal = { filterVersion: 2, expectedVersion, bindings: [{ subscriptionId: 2, nameFilter }] }
+    const preview = await client.post<{ items: Array<{ sampleMatchedNodes: unknown[] }> }>(
+      '/groups/subscription-preview',
+      { ...proposal, groupId: '1' },
+    )
+    expect(preview).toMatchObject({ filterVersion: 2, matchedCount: 1, items: [{ matchedCount: 1 }] })
+    expect(preview.items[0].sampleMatchedNodes[0]).not.toHaveProperty('link')
+    await client.put('/groups/1/subscriptions', proposal)
+    await expect(client.put('/groups/1/subscriptions', proposal)).rejects.toThrow('Group changed')
+    const groups = await client.get<{ items: unknown[] }>('/groups', { summary: true })
+    expect(groups.items[0]).toMatchObject({
+      version: expectedVersion + 1,
+      subscriptions: [{ nameFilter, matchedCount: 1 }],
+    })
+  })
+})
+
+it('rejects empty selection and recovers the original job by its request key', async () => {
+  const client = new MockAPIClient('')
+  const path = '/nodes/latencies'
+  const request = { scope: 'all', client_request_id: 'retry' }
+  await expect(client.post(path, {})).rejects.toThrow()
+  await expect(client.post(path, { ...request, scope: 'selected', ids: [] })).rejects.toThrow()
+  const first = await client.post<{ job: { job_id: string } }>(path, request)
+  const retry = await client.post<{ job: { job_id: string } }>(path, request)
+  expect(retry.job.job_id).toBe(first.job.job_id)
+  await expect(client.post(path, { ...request, scope: 'selected', ids: [1] })).rejects.toThrow('request_id_conflict')
+  await client.post(path, { ...request, client_request_id: 'independent' })
+  const recovered = await client.get<{ job: { job_id: string } }>('/nodes/latencies/job', {
+    client_request_id: 'retry',
+  })
+  expect(recovered.job.job_id).toBe(first.job.job_id)
 })

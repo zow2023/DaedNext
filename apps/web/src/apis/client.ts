@@ -154,6 +154,9 @@ export class APIResponseError extends Error {
     readonly errorCode: string | null,
     readonly retryable: boolean,
     readonly diagnostics?: ReturnType<typeof reloadDiagnostics>,
+    readonly deletion?: { confirmation: string; groups: { name: string }[] },
+    readonly pinEdit?: { confirmation: string; groups: { name: string }[] },
+    readonly latencyJob?: import('./node_latency_job_query').NodeLatencyJobAPI,
   ) {
     super(message)
     this.name = 'APIResponseError'
@@ -260,7 +263,18 @@ export class APIClient implements APIClientInterface {
       if (!response.ok) {
         const message = responseErrorMessage(response, payload)
         const metadata = responseErrorMetadata(payload)
-        if (!options?.suppressErrorToast) {
+        const challenge =
+          (path === '/subscriptions' || path.startsWith('/nodes/')) &&
+          response.status === 409 &&
+          typeof payload === 'object' &&
+          payload !== null &&
+          'confirmation' in payload &&
+          typeof payload.confirmation === 'string' &&
+          'groups' in payload &&
+          Array.isArray(payload.groups)
+            ? { confirmation: payload.confirmation, groups: payload.groups }
+            : undefined
+        if (!options?.suppressErrorToast && !challenge) {
           toast.error(message)
         }
         throw new APIResponseError(
@@ -269,6 +283,11 @@ export class APIClient implements APIClientInterface {
           metadata.errorCode,
           metadata.retryable,
           path === '/runtime/reload' ? reloadDiagnostics(payload, response.headers.get('Retry-After')) : undefined,
+          path === '/subscriptions' ? challenge : undefined,
+          path.startsWith('/nodes/') ? challenge : undefined,
+          path === '/nodes/latencies' && response.status === 409
+            ? (payload as { job?: import('./node_latency_job_query').NodeLatencyJobAPI })?.job
+            : undefined,
         )
       }
 

@@ -1,9 +1,12 @@
 import type { QueryClient } from '@tanstack/react-query'
 import type { SubscriptionResourceUpdate } from '../resource_updates'
 import type {
+  DAEBundleGroupSubscription,
   ImportArgument,
   NodeListView,
+  PoolFields,
   SubscriptionListView,
+  SubscriptionNameFilter,
   SubscriptionResource,
   SubscriptionSummaryListView,
   SubscriptionSummaryResource,
@@ -16,7 +19,6 @@ import { toID, toNumericID } from '../client'
 import { invalidateQueryKeys, webQueryKeys } from '../query_cache'
 import { updateSubscriptionResource } from '../resource_updates'
 import { invalidateChangedSubscriptionResources } from '../subscription_cache'
-import { applyOptimisticSubscriptionDelete, restoreSubscriptionDeleteCache } from '../subscription_delete_cache'
 import { importSubscriptions, SUBSCRIPTION_BULK_REQUEST_CONCURRENCY } from '../subscription_import'
 import { invalidateGroupResource } from './groups'
 import { adaptNodesConnection } from './nodes'
@@ -34,6 +36,7 @@ export interface SubscriptionAPI {
   useProxy: boolean
   fetchDns?: string | null
   nodeDns?: string | null
+  excludeKeywords?: string | null
   nodeCount: number
 }
 
@@ -100,6 +103,7 @@ export function useSubscriptionsQuery(enabled = true) {
             useProxy: subscription.useProxy,
             fetchDns: subscription.fetchDns,
             nodeDns: subscription.nodeDns,
+            excludeKeywords: subscription.excludeKeywords,
             nodeCount: subscription.nodeCount,
             nodes: adaptNodesConnection(nodes),
           }
@@ -124,6 +128,7 @@ export function adaptSubscriptionSummary(subscription: SubscriptionAPI): Subscri
     useProxy: subscription.useProxy,
     fetchDns: subscription.fetchDns,
     nodeDns: subscription.nodeDns,
+    excludeKeywords: subscription.excludeKeywords,
     nodeCount: subscription.nodeCount,
   }
 }
@@ -134,6 +139,7 @@ export function invalidateEditedSubscriptionResources(queryClient: QueryClient) 
     webQueryKeys.subscription.expanded(),
     webQueryKeys.node.latency(),
     webQueryKeys.node.latencyJob(),
+    webQueryKeys.group.previews(),
     webQueryKeys.group.summary(),
     webQueryKeys.group.expanded(),
     webQueryKeys.general.state(),
@@ -149,19 +155,41 @@ export function useGroupAddSubscriptionsMutation() {
       id,
       subscriptionIDs,
       nameFilterRegex,
+      nameFilter,
     }: {
       id: string
       subscriptionIDs: string[]
       nameFilterRegex?: string | null
+      nameFilter?: SubscriptionNameFilter | null
     }) => {
       await apiClient.post(`/groups/${id}/subscriptions`, {
         subscriptionIds: subscriptionIDs.map(toNumericID),
-        nameFilterRegex: nameFilterRegex ?? null,
+        ...(nameFilter ? { filterVersion: 2, nameFilter } : { nameFilterRegex: nameFilterRegex ?? null }),
       })
     },
     onSuccess: async () => {
       await invalidateGroupResource(queryClient, { generalState: true })
     },
+  })
+}
+
+export function useReplaceGroupSubscriptionsMutation() {
+  const apiClient = useAPIClient()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async ({
+      id,
+      ...body
+    }: PoolFields & {
+      id: string
+      expectedVersion: number
+      expectedInputVersion: number
+      bindings: DAEBundleGroupSubscription[]
+      confirmEmpty: boolean
+    }) => {
+      await apiClient.put(`/groups/${id}/subscriptions`, { filterVersion: body.subscriptionScope ? 3 : 2, ...body })
+    },
+    onSuccess: async () => invalidateGroupResource(queryClient, { generalState: true }),
   })
 }
 
@@ -212,13 +240,12 @@ export function useRemoveSubscriptionsMutation() {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async (ids: string[]) => {
-      const result = await apiClient.delete<{ removed: number }>('/subscriptions', { ids: ids.map(toNumericID) })
+    mutationFn: async ({ ids, confirmation }: { ids: string[]; confirmation?: string }) => {
+      const result = await apiClient.delete<{ removed: number }>('/subscriptions', {
+        ids: ids.map(toNumericID),
+        confirmation,
+      })
       return result.removed
-    },
-    onMutate: (ids) => applyOptimisticSubscriptionDelete(queryClient, ids),
-    onError: (_error, _ids, snapshots) => {
-      restoreSubscriptionDeleteCache(queryClient, snapshots)
     },
     onSettled: () => {
       void invalidateQueryKeys(queryClient, [
@@ -227,6 +254,7 @@ export function useRemoveSubscriptionsMutation() {
         webQueryKeys.node.subscriptionBackedList(),
         webQueryKeys.node.latency(),
         webQueryKeys.node.latencyJob(),
+        webQueryKeys.group.previews(),
         webQueryKeys.group.summary(),
         webQueryKeys.group.expanded(),
         webQueryKeys.general.state(),

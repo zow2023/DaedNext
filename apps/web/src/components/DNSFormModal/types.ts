@@ -1,4 +1,7 @@
+import type { DomainTTL } from './domainTTL'
+import type { ECSMode, ECSSettings } from './ecs'
 export interface Upstream {
+  ecs?: ECSMode
   id: string
   name: string
   link: string
@@ -16,6 +19,7 @@ export interface ResolverGroup {
 }
 
 export interface RoutingRule {
+  ecs?: ECSMode
   id: string
   matcher: string
   target: string
@@ -30,7 +34,13 @@ export interface DNSPreservedLines {
 }
 
 export interface DNSConfig {
+  ecs?: ECSSettings
+  ipPreference?: '0' | '4' | '6'
+  domainTTLs?: DomainTTL[]
+  domainTTLComments?: string[]
+  rawDomainTTLs?: boolean
   bootstrap?: string
+  cacheSize?: number
   cacheTtl?: number
   staleRetention?: number
   upstreams: Upstream[]

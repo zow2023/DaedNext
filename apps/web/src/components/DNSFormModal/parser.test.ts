@@ -36,13 +36,18 @@ dns {
 `)
     expect(parsed.cacheTtl).toBe(300)
     expect(parsed.staleRetention).toBe(30)
-    expect(parsed.others).toContain('cache_ttl: 10')
+    expect(parsed.domainTTLs?.map(({ domain, seconds }) => [domain, seconds])).toEqual([
+      ['cache_ttl', '10'],
+      ['example.org', '0'],
+    ])
     expect(parsed.others).toContain('# keep cache note')
 
     const text = generateDNSConfig({ ...parsed, cacheTtl: 600, staleRetention: 0 })
     expect(text).toContain('cache_ttl: 600')
     expect(text).toContain('stale_retention: 0')
-    expect(parseDNSConfig(text)).toEqual({ ...parsed, cacheTtl: 600, staleRetention: 0 })
+    const again = parseDNSConfig(text)
+    expect(again).toMatchObject({ cacheTtl: 600, staleRetention: 0, others: parsed.others })
+    expect(generateDNSConfig(again)).toBe(text)
 
     const cleared = generateDNSConfig({ ...parsed, cacheTtl: undefined, staleRetention: undefined })
     expect(parseDNSConfig(cleared).cacheTtl).toBeUndefined()
@@ -157,5 +162,22 @@ describe('bootstrap directive', () => {
     expect(rendered).not.toContain(value)
     expect(parseDNSConfig(rendered).bootstrap).toBe('127.0.0.1:5353')
     expect(parseDNSConfig(generateDNSConfig({ ...config, bootstrap: '' })).bootstrap).toBeUndefined()
+  })
+})
+
+describe('dNS response capacity', () => {
+  it('preserves automatic sizing and limits without rewriting other directives', () => {
+    const base = 'cache_ttl: 3600\nstale_retention: 30\n# cache_size: 77\n'
+    const config = parseDNSConfig(base)
+    expect(config.cacheSize).toBeUndefined()
+    for (const size of [0, 256, 8192, 16385, 262144]) {
+      const text = generateDNSConfig({ ...config, cacheSize: size })
+      expect(parseDNSConfig(text)).toMatchObject({ cacheSize: size, cacheTtl: 3600, staleRetention: 30 })
+      expect(generateDNSConfig({ ...parseDNSConfig(text), cacheSize: undefined })).toEqual(generateDNSConfig(config))
+    }
+  })
+  it('rejects ambiguous or invalid entry counts', () => {
+    for (const raw of ['-1', '255', '262145', '1s', '512.0', '0x400', '0\ncache_size: 256'])
+      expect(() => parseDNSConfig(`cache_size: ${raw}`)).toThrow()
   })
 })

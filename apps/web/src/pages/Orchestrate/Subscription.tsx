@@ -4,7 +4,7 @@ import type { QRCodeModalRef } from '~/components/QRCodeModal'
 import { Droppable } from '@hello-pangea/dnd'
 import dayjs from 'dayjs'
 import { CloudCog, CloudUpload, Download, Eye, Gauge, Pencil, Square } from 'lucide-react'
-import { Fragment, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   useImportSubscriptionsMutation,
@@ -12,6 +12,7 @@ import {
   useUpdateSubscriptionMutation,
   useUpdateSubscriptionsMutation,
 } from '~/apis'
+import { APIResponseError } from '~/apis/client'
 import { DuplicateSubscriptionTagError } from '~/apis/subscription_import'
 import { EditSubscriptionFormModal } from '~/components/EditSubscriptionFormModal'
 import { ImportResourceFormModal } from '~/components/ImportResourceFormModal'
@@ -20,15 +21,68 @@ import { Section } from '~/components/Section'
 import { SortableSubscriptionCard } from '~/components/SortableSubscriptionCard'
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '~/components/ui/accordion'
 import { Button } from '~/components/ui/button'
+import { Dialog, DialogContent, DialogFooter, DialogTitle } from '~/components/ui/dialog'
 import { SimpleTooltip } from '~/components/ui/tooltip'
 import { UpdateSubscriptionAction } from '~/components/UpdateSubscriptionAction'
 import { useDisclosure } from '~/hooks'
 import { cn } from '~/lib/utils'
 import { SubscriptionNodeWindow } from './SubscriptionNodeWindow'
 
+function revealSubscription(item: HTMLElement) {
+  const list = item.closest<HTMLElement>('[data-subscription-list]')
+  if (!list) return
+
+  const bounds = list.getBoundingClientRect()
+  const panel = item.getBoundingClientRect()
+  const header = document.querySelector('.console-header')?.getBoundingClientRect().bottom ?? 0
+  const nav = document.querySelector('.shell-mobile-nav')?.getBoundingClientRect()
+  const bottom = nav?.height ? nav.top : window.innerHeight
+  const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+
+  // Reveal the whole panel when it fits, otherwise keep its trigger and first rows in view.
+  const inside = Math.max(0, Math.min(panel.bottom - bounds.bottom, panel.top - bounds.top))
+  const visibleEnd = Math.min(panel.bottom - inside, bounds.bottom)
+  const page = Math.max(0, Math.min(visibleEnd - bottom, panel.top - inside - header))
+  if (inside > 0) list.scrollBy({ top: Math.ceil(inside), behavior })
+  if (page > 0) window.scrollBy({ top: Math.ceil(page), behavior })
+}
+
+function SubscriptionNodes({ children }: { children: React.ReactNode }) {
+  const { t } = useTranslation()
+  const itemRef = useRef<HTMLDivElement>(null)
+  const [open, setOpen] = useState(false)
+
+  useEffect(() => {
+    const item = itemRef.current
+    if (!open || !item) return
+
+    let cancelled = false
+    const frame = requestAnimationFrame(async () => {
+      const content = item.querySelector('[data-slot="accordion-content"]')
+      if (!content) return
+      await Promise.allSettled(content.getAnimations().map((animation) => animation.finished))
+      if (!cancelled && item.dataset.state === 'open') revealSubscription(item)
+    })
+    return () => {
+      cancelled = true
+      cancelAnimationFrame(frame)
+    }
+  }, [open])
+
+  return (
+    <Accordion type="single" collapsible className="mt-2 w-full" onValueChange={(value) => setOpen(!!value)}>
+      <AccordionItem ref={itemRef} value="node" className="border-none">
+        <AccordionTrigger className="py-1 text-xs hover:no-underline">{t('actions.show content')}</AccordionTrigger>
+        <AccordionContent>{children}</AccordionContent>
+      </AccordionItem>
+    </Accordion>
+  )
+}
+
 export function SubscriptionResource({
   sortedSubscriptions,
   nodeLatencies,
+  onProbe,
   testingLatencies,
   cancellingLatencies,
   testingLatencyProgress,
@@ -37,6 +91,7 @@ export function SubscriptionResource({
   onCancelNodeLatencies,
 }: {
   sortedSubscriptions: SubscriptionListView['subscriptions']
+  onProbe?: (id: string) => void
   nodeLatencies?: Record<string, NodeLatencyProbeResult>
   testingLatencies?: boolean
   cancellingLatencies?: boolean
@@ -65,13 +120,34 @@ export function SubscriptionResource({
     useProxy: boolean
     fetchDns?: string | null
     nodeDns?: string | null
+    excludeKeywords?: string | null
   }>()
   const qrCodeModalRef = useRef<QRCodeModalRef>(null)
   const removeSubscriptionsMutation = useRemoveSubscriptionsMutation()
+  const [removal, setRemoval] = useState<{ id: string; confirmation: string; names: string }>()
+  function removeSource(id: string, confirmation?: string) {
+    removeSubscriptionsMutation.mutate(
+      { ids: [id], confirmation },
+      {
+        onError(error) {
+          if (error instanceof APIResponseError && error.deletion)
+            setRemoval({
+              id,
+              confirmation: error.deletion.confirmation,
+              names: error.deletion.groups.map((g) => g.name).join('、'),
+            })
+          else setRemoval(undefined)
+        },
+        onSuccess: () => setRemoval(undefined),
+      },
+    )
+  }
   const importSubscriptionsMutation = useImportSubscriptionsMutation()
   const updateSubscriptionsMutation = useUpdateSubscriptionsMutation()
   const updateSubscriptionMutation = useUpdateSubscriptionMutation()
-  const measuredNodeCount = Object.keys(nodeLatencies || {}).length
+  const measuredNodeCount = Object.values(nodeLatencies || {}).filter(
+    (row) => row.alive && Number.isFinite(row.latencyMs),
+  ).length
   const latencyActionStatus = testingLatencyProgress
     ? `${testingLatencyProgress.completed}/${testingLatencyProgress.total}`
     : lastLatencyProbeAt
@@ -142,6 +218,7 @@ export function SubscriptionResource({
           <div
             ref={provided.innerRef}
             {...provided.droppableProps}
+            data-subscription-list=""
             className={cn(
               'flex max-h-[min(760px,calc(100vh-16rem))] min-h-[100px] flex-col gap-3 overflow-y-auto overscroll-contain pr-1',
               snapshot.isDraggingOver && 'bg-primary/5 rounded-lg',
@@ -149,7 +226,19 @@ export function SubscriptionResource({
           >
             {sortedSubscriptions.map(
               (
-                { id: subscriptionID, tag, link, updatedAt, cronExp, cronEnable, useProxy, fetchDns, nodeDns, nodes },
+                {
+                  id: subscriptionID,
+                  tag,
+                  link,
+                  updatedAt,
+                  cronExp,
+                  cronEnable,
+                  useProxy,
+                  fetchDns,
+                  nodeDns,
+                  excludeKeywords,
+                  nodes,
+                },
                 index,
               ) => (
                 <SortableSubscriptionCard
@@ -160,11 +249,24 @@ export function SubscriptionResource({
                   leftSection={`${nodes.items.length} ${t('node')}`}
                   actions={
                     <Fragment>
+                      <SimpleTooltip label={t('latency.subscription')}>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          aria-label={t('latency.subscription')}
+                          disabled={!onProbe}
+                          className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
+                          onClick={() => onProbe?.(subscriptionID)}
+                        >
+                          <Gauge className="h-4 w-4" />
+                        </Button>
+                      </SimpleTooltip>
                       <SimpleTooltip label={t('actions.edit')}>
                         <Button
                           variant="ghost"
                           size="xs"
                           className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
+                          aria-label={t('editSubscription')}
                           onClick={() => {
                             setEditingSubscription({
                               id: subscriptionID,
@@ -175,6 +277,7 @@ export function SubscriptionResource({
                               useProxy,
                               fetchDns,
                               nodeDns,
+                              excludeKeywords,
                             })
                             openEditSubscriptionFormModal()
                           }}
@@ -201,7 +304,7 @@ export function SubscriptionResource({
                       <UpdateSubscriptionAction id={subscriptionID} loading={updateSubscriptionsMutation.isPending} />
                     </Fragment>
                   }
-                  onRemove={() => removeSubscriptionsMutation.mutate([subscriptionID])}
+                  onRemove={() => removeSource(subscriptionID)}
                 >
                   <div className="flex flex-wrap items-center gap-2 text-xs opacity-70">
                     <span>{dayjs(updatedAt).format('YYYY-MM-DD HH:mm:ss')}</span>
@@ -220,21 +323,14 @@ export function SubscriptionResource({
 
                   <Spoiler label={link} showLabel={t('actions.show sensitive')} hideLabel={t('actions.hide')} />
 
-                  <Accordion type="single" collapsible className="w-full mt-2">
-                    <AccordionItem value="node" className="border-none">
-                      <AccordionTrigger className="text-xs py-1 hover:no-underline">
-                        {t('actions.show content')}
-                      </AccordionTrigger>
-                      <AccordionContent>
-                        <SubscriptionNodeWindow
-                          subscriptionId={subscriptionID}
-                          revision={updatedAt}
-                          nodes={nodes.items}
-                          nodeLatencies={nodeLatencies}
-                        />
-                      </AccordionContent>
-                    </AccordionItem>
-                  </Accordion>
+                  <SubscriptionNodes>
+                    <SubscriptionNodeWindow
+                      subscriptionId={subscriptionID}
+                      revision={updatedAt}
+                      nodes={nodes.items}
+                      nodeLatencies={nodeLatencies}
+                    />
+                  </SubscriptionNodes>
                 </SortableSubscriptionCard>
               ),
             )}
@@ -272,6 +368,28 @@ export function SubscriptionResource({
           await updateSubscriptionMutation.mutateAsync(values)
         }}
       />
+      <Dialog
+        open={!!removal}
+        onOpenChange={(v) => {
+          if (!v) setRemoval(undefined)
+        }}
+      >
+        <DialogContent>
+          <DialogTitle>{t('groupPicker.sync')}</DialogTitle>
+          <p>{t('groupPicker.deleteWarning', { names: removal?.names })}</p>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRemoval(undefined)}>
+              {t('confirmModal.cancel')}
+            </Button>
+            <Button
+              disabled={removeSubscriptionsMutation.isPending}
+              onClick={() => removal && removeSource(removal.id, removal.confirmation)}
+            >
+              {t('confirmModal.confirm')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </Section>
   )
 }

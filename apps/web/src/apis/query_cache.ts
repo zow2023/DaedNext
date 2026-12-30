@@ -50,6 +50,7 @@ export const webQueryKeys = {
     root: () => rootKey(QUERY_KEY_GROUP),
     summary: () => childKey(QUERY_KEY_GROUP, 'summary'),
     expanded: () => childKey(QUERY_KEY_GROUP, 'expanded'),
+    previews: () => childKey(QUERY_KEY_GROUP, 'subscription-preview'),
     subscriptionPreview: (subscriptionIDs: readonly string[], nameFilterRegex: string) =>
       childKey(QUERY_KEY_GROUP, 'subscription-preview', [...subscriptionIDs], nameFilterRegex),
   },
@@ -62,6 +63,7 @@ export const webQueryKeys = {
   geodata: {
     status: () => rootKey(QUERY_KEY_GEODATA),
     settings: () => childKey(QUERY_KEY_GEODATA, 'settings'),
+    progress: () => childKey(QUERY_KEY_GEODATA, 'progress'),
   },
   node: {
     list: () => rootKey(QUERY_KEY_NODE),

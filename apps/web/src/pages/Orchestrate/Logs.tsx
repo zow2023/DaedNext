@@ -1,36 +1,35 @@
 import type { CSSProperties } from 'react'
-import type { LogEntry } from '~/apis'
+import type { LogEntry, NodeResource, SubscriptionSummaryResource } from '~/apis'
 import { useStore } from '@nanostores/react'
 import { FileText, RefreshCw, Search, Settings2, Trash2 } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import {
-  buildLogEventsURL,
   useClearLogsMutation,
   useLogSettingsQuery,
-  useLogsQuery,
   useRuntimeLogLevelQuery,
   useSetRuntimeLogLevelMutation,
   useUpdateLogSettingsMutation,
 } from '~/apis'
-import { subscribeEventStream } from '~/apis/event_stream'
 import { isLogSnapshotUnstable } from '~/apis/resources/logs_query'
 import { Button } from '~/components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '~/components/ui/dialog'
 import { Input } from '~/components/ui/input'
 import { Select } from '~/components/ui/select'
 import { Switch } from '~/components/ui/switch'
+import { Textarea } from '~/components/ui/textarea'
 import { SimpleTooltip } from '~/components/ui/tooltip'
 import { cn } from '~/lib/utils'
-import { isMockMode } from '~/mocks'
 import { endpointURLAtom, tokenAtom } from '~/store'
+import { copyLog } from './copyLog'
+import { buildLogNodeNames, categories, levelNotice, outsideCapture, presentLog } from './logPresentation'
+import { exportLogs, shareLog } from './logSharing'
+import { useLogFeed } from './useLogFeed'
 
 const runtimeLevelOptions = ['error', 'warn', 'info', 'debug', 'trace'] as const
 const levelFilterOptions = ['all', ...runtimeLevelOptions] as const
-const maxRenderedEntries = 500
 const searchDebounceMs = 300
-const logFlushDelayMs = 100
-const logAutoScrollBottomThresholdPx = 48
 const logEntryContainmentStyle: CSSProperties = {
   contentVisibility: 'auto',
   containIntrinsicSize: '72px',
@@ -63,87 +62,121 @@ function displayLevel(level: string) {
   return level === 'warning' ? 'warn' : level
 }
 
-function entryFields(entry: LogEntry) {
-  return Object.entries(entry.fields ?? {})
-}
-
-function displayFieldValue(value: string) {
-  return value === '' ? '-' : value
-}
-
-function canonicalLogLevel(level: string) {
-  const normalized = level.trim().toLowerCase()
-  return normalized === 'warning' ? 'warn' : normalized
-}
-
-function logEntryMatchesFilter(entry: LogEntry, level: string, query: string) {
-  const normalizedLevel = canonicalLogLevel(level)
-  if (normalizedLevel !== '' && normalizedLevel !== 'all' && canonicalLogLevel(entry.level) !== normalizedLevel) {
-    return false
-  }
-
-  const normalizedQuery = query.trim().toLowerCase()
-  if (normalizedQuery === '') return true
-  if (entry.message.toLowerCase().includes(normalizedQuery)) return true
-
-  return Object.entries(entry.fields ?? {}).some(([key, value]) => {
-    return key.toLowerCase().includes(normalizedQuery) || value.toLowerCase().includes(normalizedQuery)
-  })
-}
-
 function formatLogTime(timestamp: string) {
   const date = new Date(timestamp)
-  if (!Number.isNaN(date.getTime())) {
-    const twoDigits = (value: number) => value.toString().padStart(2, '0')
-    return `${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}:${twoDigits(date.getSeconds())}`
-  }
-  return timestamp
+  if (!Number.isFinite(date.getTime())) return '—'
+  return date.toDateString() === new Date().toDateString() ? date.toLocaleTimeString() : date.toLocaleString()
 }
 
-const LogEntryItem = memo(({ entry }: { entry: LogEntry }) => {
-  const fields = entryFields(entry)
+const groups = [
+  ['result', /^(?:event|stage|outcome|category|truncated|op_id|reply_forwarded)$/],
+  ['error', /error|reason/],
+  ['metrics', /bytes|_ms$|_len$|count|additional|rcode/],
+  ['route', /.*/],
+] as const
+interface LogEntryProps {
+  entry: LogEntry
+  strict: boolean
+  historical: boolean
+  onCopy: (entry: LogEntry) => void
+  nodeNames: ReadonlyMap<string, string>
+}
+
+const LogEntryItem = memo(({ entry, strict, historical, nodeNames, onCopy }: LogEntryProps) => {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+  const shown = presentLog(entry, strict, nodeNames, t('logs.fields.dialer'))
+  const f = shown.fields
+  const status = f.outcome ? t(`logs.results.${f.outcome}`, { defaultValue: f.outcome }) : t('logs.legacyRow')
+  const label = f.event ? t(`logs.events.${f.event}`, { defaultValue: f.event.replaceAll('_', ' ') }) : status
+  const detail = [
+    historical ? t('logs.historyLabel') : null,
+    label,
+    f.event &&
+    f.outcome &&
+    f.outcome !== 'ok' &&
+    !f.event.endsWith('_failed') &&
+    !f.event.endsWith('_blocked') &&
+    !f.event.endsWith('_dropped')
+      ? status
+      : null,
+    f.peer,
+    f.qname || f.sniffed || f.ip || f.original_dst,
+    f.dialer || f.node_tag || f.upstream || f.outbound,
+    f.elapsed_ms || f.total_ms ? `${f.elapsed_ms ?? f.total_ms} ms` : null,
+    f.error_code !== f.event ? f.error_code : null,
+    f.count ? t('logs.repeats', { count: Number(f.count), extra: f.additional }) : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  const seen = new Set<string>()
   return (
-    <div
+    <article
       style={logEntryContainmentStyle}
-      className="rounded-lg border border-[color:var(--shell-line)]/60 bg-[color:var(--shell-surface)]/72 px-2.5 py-2 sm:grid sm:grid-cols-[5.5rem_4.5rem_minmax(0,1fr)] sm:gap-2"
+      className="rounded-lg border border-[color:var(--shell-line)]/60 bg-[color:var(--shell-surface)]/72"
     >
-      <div className="flex min-w-0 items-center gap-2 sm:contents">
-        <span className="shrink-0 text-muted-foreground">{formatLogTime(entry.ts)}</span>
-        <span
-          className={cn(
-            'shrink-0 rounded-md border border-current/20 px-1.5 py-0.5 text-[10px] font-bold uppercase leading-none sm:border-0 sm:px-0 sm:py-0 sm:text-xs sm:leading-relaxed',
-            levelTone(entry.level),
-          )}
-        >
-          {displayLevel(entry.level)}
-        </span>
-      </div>
-      <div className="mt-1 min-w-0 text-foreground sm:mt-0">
-        <div className="break-words">{entry.message}</div>
-        {fields.length > 0 ? (
-          <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-[10.5px] leading-snug text-muted-foreground sm:text-[11px]">
-            {fields.map(([key, value]) => {
-              const displayValue = displayFieldValue(value)
-              return (
-                <span
-                  key={key}
-                  title={`${key}=${displayValue}`}
-                  className="inline-flex max-w-full min-w-0 items-baseline rounded-md border border-[color:var(--shell-line)]/55 bg-[color:var(--shell-surface-soft)]/56 px-1.5 py-0.5"
-                >
-                  <span className="shrink-0 text-muted-foreground/75">{key}=</span>
-                  <span className="min-w-0 break-all text-muted-foreground">{displayValue}</span>
-                </span>
-              )
-            })}
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="grid w-full grid-cols-[auto_auto_1fr_auto] items-baseline gap-2 px-3 py-2 text-left hover:bg-muted/50 sm:grid-cols-[7rem_4rem_5rem_minmax(0,1fr)_auto]"
+      >
+        <time className="text-muted-foreground">{formatLogTime(shown.ts)}</time>
+        <b className={cn('uppercase', levelTone(shown.level))}>{displayLevel(shown.level)}</b>
+        <span>{t(`logs.categories.${f.category ?? 'unknown'}`, { defaultValue: '—' })}</span>
+        <span className="col-span-4 row-start-2 break-all sm:col-span-1 sm:row-auto">{detail}</span>
+        <span aria-hidden>{open ? '−' : '+'}</span>
+      </button>
+      {open && (
+        <div className="border-t p-3">
+          <div className="flex flex-wrap items-center gap-3 text-muted-foreground">
+            <span>{shown.ts}</span>
+            <Button size="sm" variant="outline" onClick={() => onCopy(entry)}>
+              {t('logs.copy')}
+            </Button>
+            {f.truncated === 'true' && <strong>{t('logs.truncated')}</strong>}
           </div>
-        ) : null}
-      </div>
-    </div>
+          {groups.map(([name, match]) => {
+            const rows = Object.entries(shown.fields).filter(([k]) => match.test(k) && !seen.has(k))
+            rows.forEach(([k]) => seen.add(k))
+            return (
+              rows.length > 0 && (
+                <div className="mt-2" key={name}>
+                  <strong>{t(`logs.groups.${name}`, { defaultValue: name })}</strong>
+                  <dl className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-3 break-all">
+                    {rows.map(([k, v]) => (
+                      <div className="contents" key={k}>
+                        <dt className="text-muted-foreground">{t(`logs.fields.${k}`, { defaultValue: k })}</dt>
+                        <dd>{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              )
+            )
+          })}
+        </div>
+      )}
+    </article>
   )
 })
 
-export function LogResource() {
+interface LogResourceProps {
+  nodes: readonly NodeResource[]
+  subscriptionNodes: readonly NodeResource[]
+  subscriptions: readonly SubscriptionSummaryResource[]
+}
+
+export function LogResource({ nodes, subscriptionNodes, subscriptions }: LogResourceProps) {
   const { t } = useTranslation()
+  const nodeNames = useMemo(
+    () =>
+      buildLogNodeNames(nodes, subscriptionNodes, subscriptions, {
+        manual: t('logs.manual'),
+        subscription: t('logs.categories.subscription'),
+      }),
+    [nodes, subscriptionNodes, subscriptions, t],
+  )
   const endpointURL = useStore(endpointURLAtom)
   const token = useStore(tokenAtom)
   const [levelFilter, setLevelFilter] = useState('all')
@@ -151,47 +184,75 @@ export function LogResource() {
   const [appliedSearch, setAppliedSearch] = useState('')
   const [autoScroll, setAutoScroll] = useState(true)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsEntries, setSettingsEntries] = useState('')
-  const [settingsMaxMb, setSettingsMaxMb] = useState('')
+  const [entriesDraft, setEntriesDraft] = useState<string>()
+  const [sizeDraft, setSizeDraft] = useState<string>()
   const logViewportRef = useRef<HTMLDivElement>(null)
-  const pendingEntriesRef = useRef<LogEntry[]>([])
-  const flushTimerRef = useRef<number | null>(null)
-  const knownEntryIdsRef = useRef<Set<number>>(new Set())
-  const followLogTailRef = useRef(true)
-
-  const logsQuery = useLogsQuery({ level: levelFilter, query: appliedSearch })
+  const logListRef = useRef<HTMLDivElement>(null)
+  const previousFirstRowRef = useRef<Element | null>(null)
+  const scrollPositionRef = useRef(0)
+  const [category, setCategory] = useState('all')
+  const [strict, setStrict] = useState(() => {
+    try {
+      return localStorage.getItem('logPrivacy') === 'strict'
+    } catch {
+      return true
+    }
+  })
+  const [dismissed, setDismissed] = useState('')
+  const [confirm, setConfirm] = useState(false)
+  const [start, setStart] = useState('')
+  const [end, setEnd] = useState('')
+  const from = start ? Math.floor(Date.parse(start) / 1000) : undefined
+  const to = end ? Math.floor(Date.parse(end) / 1000) + 59 : undefined
+  const feed = useLogFeed(endpointURL, token || '', levelFilter, appliedSearch, category, from, to)
+  const { logsQuery, modern, entries, paused } = feed
+  // Keep the feed in cursor order for SSE, pagination and export. Reverse only the rendered copy.
+  const newestFirst = useMemo(() => [...entries].reverse(), [entries])
+  const generation = logsQuery.data?.generation ?? ''
+  const summary = logsQuery.data?.lastExitSummary
+  const summaryKey =
+    summary && JSON.stringify([endpointURL, generation, summary.ts, summary.stage, summary.errorCode, summary.opId])
+  const sharing = useMemo(() => ({ strict, nodeName: nodeNames.sharedName }), [strict, nodeNames])
+  const [manualCopy, setManualCopy] = useState<{ text: string; strict: boolean }>()
+  const copyFieldRef = useRef<HTMLTextAreaElement>(null)
+  const copy = useCallback(
+    async (entry: LogEntry) => {
+      const text = JSON.stringify(shareLog(entry, sharing), null, 2)
+      if (await copyLog(text)) toast.success(t('logs.copied'))
+      else setManualCopy({ text, strict: sharing.strict })
+    },
+    [sharing, t],
+  )
+  const download = () => {
+    const data = exportLogs(
+      entries,
+      generation,
+      { level: levelFilter, category, from, to, searched: !!appliedSearch },
+      feed.gap,
+      sharing,
+    )
+    const uri = URL.createObjectURL(new Blob([data], { type: 'application/json' }))
+    const link = document.createElement('a')
+    link.download = 'daed-logs.json'
+    link.href = uri
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(uri), 1000)
+  }
   const settingsQuery = useLogSettingsQuery()
   const runtimeLevelQuery = useRuntimeLogLevelQuery()
   const setRuntimeLogLevelMutation = useSetRuntimeLogLevelMutation()
   const clearLogsMutation = useClearLogsMutation()
   const updateLogSettingsMutation = useUpdateLogSettingsMutation()
-  const [entries, setEntries] = useState<LogEntry[]>([])
-  const [streamAfterId, setStreamAfterId] = useState<number | null>(null)
-  const runtimeLevel = runtimeLevelQuery.data?.level || 'error'
+  const runtimeLevel = runtimeLevelQuery.isError ? '' : (runtimeLevelQuery.data?.level ?? '')
+  const settingsEntries = entriesDraft ?? String(settingsQuery.data?.maxEntries ?? '')
+  const settingsMaxMb =
+    sizeDraft ?? (settingsQuery.data ? String(Math.round(settingsQuery.data.maxBytes / 1024 / 1024)) : '')
 
-  useEffect(() => {
-    const queriedEntries = logsQuery.data?.items
-    pendingEntriesRef.current = []
-    if (flushTimerRef.current !== null) {
-      window.clearTimeout(flushTimerRef.current)
-      flushTimerRef.current = null
-    }
-    if (!queriedEntries) {
-      knownEntryIdsRef.current.clear()
-      setEntries([])
-      setStreamAfterId(null)
-      return
-    }
-    knownEntryIdsRef.current = new Set(queriedEntries.map((entry) => entry.id))
-    setEntries(queriedEntries)
-    setStreamAfterId(queriedEntries.reduce((maxId, entry) => Math.max(maxId, entry.id), 0))
-  }, [logsQuery.data?.items])
-
-  useEffect(() => {
-    if (!settingsQuery.data) return
-    setSettingsEntries(String(settingsQuery.data.maxEntries))
-    setSettingsMaxMb(String(Math.round(settingsQuery.data.maxBytes / 1024 / 1024)))
-  }, [settingsQuery.data])
+  function openSettings() {
+    setEntriesDraft(undefined)
+    setSizeDraft(undefined)
+    setSettingsOpen(true)
+  }
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -200,98 +261,47 @@ export function LogResource() {
     return () => window.clearTimeout(timer)
   }, [searchDraft])
 
-  const streamURL = useMemo(() => {
-    if (isMockMode() || !token || typeof fetch === 'undefined' || streamAfterId === null || !logsQuery.data) return null
-    return buildLogEventsURL(endpointURL, levelFilter, appliedSearch, streamAfterId)
-  }, [appliedSearch, endpointURL, levelFilter, logsQuery.data, streamAfterId, token])
+  function showNewest() {
+    scrollPositionRef.current = 0
+    if (logViewportRef.current) logViewportRef.current.scrollTop = 0
+  }
 
-  useEffect(() => {
-    if (!streamURL) return
+  function handleAutoScrollChange(checked: boolean) {
+    setAutoScroll(checked)
+    if (checked) showNewest()
+  }
 
-    const flushPendingEntries = () => {
-      flushTimerRef.current = null
-      const pendingEntries = pendingEntriesRef.current
-      if (pendingEntries.length === 0) return
-      pendingEntriesRef.current = []
-
-      setEntries((current) => {
-        const next = [...current, ...pendingEntries]
-        const trimmed = next.length > maxRenderedEntries ? next.slice(next.length - maxRenderedEntries) : next
-        knownEntryIdsRef.current = new Set(trimmed.map((entry) => entry.id))
-        return trimmed
-      })
-    }
-
-    const scheduleFlush = () => {
-      if (flushTimerRef.current !== null) return
-      flushTimerRef.current = window.setTimeout(flushPendingEntries, logFlushDelayMs)
-    }
-
-    const handleEntry = (data: string) => {
-      try {
-        const entry = JSON.parse(data) as LogEntry
-        if (!logEntryMatchesFilter(entry, levelFilter, appliedSearch)) return
-        if (knownEntryIdsRef.current.has(entry.id)) return
-        knownEntryIdsRef.current.add(entry.id)
-        pendingEntriesRef.current.push(entry)
-        scheduleFlush()
-      } catch {
-        // Ignore malformed stream messages.
-      }
-    }
-
-    const unsubscribe = subscribeEventStream({
-      url: streamURL,
-      token,
-      onMessage(message) {
-        if (message.event === 'log.entry') {
-          handleEntry(message.data)
-        }
-      },
-    })
-
-    return () => {
-      unsubscribe()
-      pendingEntriesRef.current = []
-      knownEntryIdsRef.current.clear()
-      if (flushTimerRef.current !== null) {
-        window.clearTimeout(flushTimerRef.current)
-        flushTimerRef.current = null
-      }
-    }
-  }, [appliedSearch, levelFilter, streamURL, token])
-
-  const scrollLogViewportToBottom = useCallback(() => {
-    const viewport = logViewportRef.current
-    if (!viewport) return
-    viewport.scrollTop = viewport.scrollHeight
-    followLogTailRef.current = true
-  }, [])
-
-  const handleAutoScrollChange = useCallback(
-    (checked: boolean) => {
-      setAutoScroll(checked)
-      followLogTailRef.current = checked
-      if (checked) {
-        window.requestAnimationFrame(scrollLogViewportToBottom)
-      }
-    },
-    [scrollLogViewportToBottom],
-  )
-
-  const handleLogViewportScroll = useCallback(() => {
-    if (!autoScroll) return
-    const viewport = logViewportRef.current
-    if (!viewport) return
-
-    const bottomDistance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
-    followLogTailRef.current = bottomDistance <= logAutoScrollBottomThresholdPx
-  }, [autoScroll])
+  function handleLogViewportScroll() {
+    scrollPositionRef.current = logViewportRef.current?.scrollTop ?? 0
+  }
 
   useLayoutEffect(() => {
-    if (!autoScroll || !followLogTailRef.current) return
-    scrollLogViewportToBottom()
-  }, [autoScroll, entries, scrollLogViewportToBottom])
+    const viewport = logViewportRef.current
+    const first = logListRef.current?.firstElementChild ?? null
+    const previous = previousFirstRowRef.current
+    previousFirstRowRef.current = first
+    if (!viewport || !first || !previous?.isConnected) {
+      showNewest()
+      return
+    }
+    if (first === previous) return
+    if (autoScroll && scrollPositionRef.current <= 1) {
+      showNewest()
+      return
+    }
+    // The former first row moves by exactly the height of the inserted rows,
+    // even when an equal number of old rows leave the 500-entry window.
+    const added = previous.getBoundingClientRect().top - first.getBoundingClientRect().top
+    viewport.scrollTop = scrollPositionRef.current + added
+    scrollPositionRef.current = viewport.scrollTop
+  }, [newestFirst, autoScroll])
+
+  function refreshLogs() {
+    showNewest()
+    void logsQuery.refetch()
+    void runtimeLevelQuery.refetch()
+    void settingsQuery.refetch()
+  }
 
   const logLevelLabels: Record<(typeof runtimeLevelOptions)[number], string> = {
     error: t('logs.levels.error'),
@@ -312,7 +322,13 @@ export function LogResource() {
   const levelFilterData = levelFilterOptions.map((level) => ({
     value: level,
     label: levelFilterLabels[level],
-  }))
+  })) as { value: string; label: string }[]
+  if (feed.canFilter)
+    levelFilterData.push(
+      ...runtimeLevelOptions.map((v) => ({ value: `${v}+`, label: logLevelLabels[v] + t('logs.andAbove') })),
+      { value: 'panic', label: 'Panic' },
+      { value: 'fatal', label: 'Fatal' },
+    )
 
   const applySearch = () => {
     setAppliedSearch(searchDraft.trim())
@@ -332,7 +348,7 @@ export function LogResource() {
 
   return (
     <section className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[color:var(--shell-line)] bg-[color:var(--shell-surface)]/96 shadow-[0_10px_24px_color-mix(in_oklab,var(--foreground)_6%,transparent)] sm:rounded-[22px]">
-      <div className="flex shrink-0 flex-col gap-2 border-b border-[color:var(--shell-line)]/80 p-3 sm:px-4 sm:py-3">
+      <div className="flex max-h-[50%] shrink-0 flex-col gap-2 overflow-auto border-b border-[color:var(--shell-line)]/80 p-3 sm:px-4 sm:py-3">
         <div className="flex min-w-0 items-center gap-3">
           <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[color:var(--shell-line)] bg-[color:var(--shell-surface-soft)] text-primary shadow-sm sm:h-10 sm:w-10">
             <FileText className="h-4 w-4 sm:h-5 sm:w-5" />
@@ -345,14 +361,25 @@ export function LogResource() {
         <div className="grid gap-2 sm:flex sm:flex-wrap sm:items-end">
           <Select
             label={t('logs.logLevel')}
+            disabled={!modern || !runtimeLevel || setRuntimeLogLevelMutation.isPending}
             data={logLevelData}
             value={runtimeLevel}
             onChange={(level) => {
-              if (level) setRuntimeLogLevelMutation.mutate(level)
+              if (level && modern && level !== runtimeLevel) setRuntimeLogLevelMutation.mutate(level)
             }}
             className="w-full sm:min-w-[7.5rem] sm:flex-none"
           />
 
+          <Select
+            label={t('logs.category')}
+            data={['all', ...categories].map((value) => ({
+              value,
+              label: t(`logs.categories.${value}`, { defaultValue: value }),
+            }))}
+            value={category}
+            disabled={!feed.canFilter}
+            onChange={(v) => setCategory(v || 'all')}
+          />
           <div className="grid grid-cols-[minmax(0,8.5rem)_minmax(0,1fr)_2.25rem] items-end gap-2 sm:contents">
             <Select
               label={t('logs.levelFilter')}
@@ -365,6 +392,8 @@ export function LogResource() {
             />
             <Input
               label={t('logs.search')}
+              type={strict ? 'password' : 'search'}
+              autoComplete="off"
               value={searchDraft}
               onChange={(event) => setSearchDraft(event.target.value)}
               onKeyDown={(event) => {
@@ -389,12 +418,7 @@ export function LogResource() {
             </label>
             <div className="flex shrink-0 items-center gap-2 sm:contents">
               <SimpleTooltip label={t('actions.refresh')}>
-                <Button
-                  variant="outline"
-                  size="icon"
-                  className="size-9 sm:size-8"
-                  onClick={() => void logsQuery.refetch()}
-                >
+                <Button variant="outline" size="icon" className="size-9 sm:size-8" onClick={refreshLogs}>
                   <RefreshCw className={cn('h-4 w-4', logsQuery.isFetching && 'animate-spin')} />
                 </Button>
               </SimpleTooltip>
@@ -403,7 +427,8 @@ export function LogResource() {
                   variant="outline"
                   size="icon"
                   className="size-9 sm:size-8"
-                  onClick={() => setSettingsOpen(true)}
+                  aria-label={t('logs.settings')}
+                  onClick={openSettings}
                 >
                   <Settings2 className="h-4 w-4" />
                 </Button>
@@ -414,18 +439,8 @@ export function LogResource() {
                   size="icon"
                   className="size-9 text-destructive hover:text-destructive sm:size-8"
                   loading={clearLogsMutation.isPending}
-                  onClick={async () => {
-                    await clearLogsMutation.mutateAsync()
-                    pendingEntriesRef.current = []
-                    knownEntryIdsRef.current.clear()
-                    setStreamAfterId(null)
-                    followLogTailRef.current = true
-                    if (flushTimerRef.current !== null) {
-                      window.clearTimeout(flushTimerRef.current)
-                      flushTimerRef.current = null
-                    }
-                    setEntries([])
-                  }}
+                  onClick={() => setConfirm(true)}
+                  disabled={!modern}
                 >
                   <Trash2 className="h-4 w-4" />
                 </Button>
@@ -433,6 +448,108 @@ export function LogResource() {
             </div>
           </div>
         </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!modern}
+            onClick={() => {
+              if (paused && autoScroll) showNewest()
+              feed.togglePause()
+            }}
+          >
+            {paused ? t('logs.resume', { count: feed.unread }) : t('logs.pause')}
+          </Button>
+          <label className="flex items-center gap-2">
+            <Switch
+              size="xs"
+              checked={strict}
+              onCheckedChange={(v) => {
+                setManualCopy(undefined)
+                setStrict(v)
+                try {
+                  localStorage.setItem('logPrivacy', v ? 'strict' : 'daily')
+                } catch {
+                  /* keep this tab's setting */
+                }
+              }}
+            />
+            {t('logs.privacy')}
+          </label>
+          <Button size="sm" variant="outline" disabled={!entries.length || !modern} onClick={download}>
+            {t('logs.export')}
+          </Button>
+          <span className="text-muted-foreground">{strict ? t('logs.shareStrict') : t('logs.shareDaily')}</span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={
+              !modern ||
+              (!logsQuery.data?.nextBeforeId &&
+                !(entries.length === 500 && entries[0]?.id > (logsQuery.data?.earliestId ?? 0)))
+            }
+            onClick={feed.older}
+          >
+            {t('logs.older')}
+          </Button>
+          <details>
+            <summary className="cursor-pointer">{t('logs.range')}</summary>
+            <div className="flex flex-wrap gap-2">
+              <Input
+                type="datetime-local"
+                label={t('logs.from')}
+                disabled={!feed.canFilter}
+                value={start}
+                onChange={(e) => setStart(e.target.value)}
+              />
+              <Input
+                type="datetime-local"
+                label={t('logs.to')}
+                disabled={!feed.canFilter}
+                value={end}
+                onChange={(e) => setEnd(e.target.value)}
+              />
+            </div>
+          </details>
+          <span className="text-muted-foreground">
+            {t(`logs.${levelNotice(runtimeLevel, levelFilter, category)}`, {
+              capture: logLevelData.find((item) => item.value === runtimeLevel)?.label ?? runtimeLevel,
+              defaultValue: runtimeLevel,
+            })}
+            {modern && entries.some((entry) => outsideCapture(runtimeLevel, entry.level)) && (
+              <button
+                type="button"
+                className="ml-2 font-medium text-primary underline"
+                onClick={() => setLevelFilter(`${runtimeLevel}+`)}
+              >
+                {t('logs.matchCapture')}
+              </button>
+            )}
+          </span>
+        </div>
+        {summary && summaryKey && dismissed !== summaryKey && (
+          <div
+            className="flex flex-wrap items-center gap-2 rounded-md border border-amber-400/40 bg-amber-400/10 p-2 text-xs"
+            role="status"
+          >
+            <strong>{t('logs.lastExit')}</strong> {formatLogTime(summary.ts)} · {summary.stage} · {summary.errorCode}
+            {!strict && (
+              <span>
+                {summary.version} {summary.opId}
+              </span>
+            )}
+            <button className="ml-auto underline" onClick={() => setDismissed(summaryKey)}>
+              {t('logs.dismiss')}
+            </button>
+          </div>
+        )}
+        {feed.gap && (
+          <div role="status" className="text-xs text-amber-600">
+            {t('logs.gap')}
+          </div>
+        )}
+        {feed.overflow > 0 && <div className="text-xs">{t('logs.overflow', { count: feed.overflow })}</div>}
+        {logsQuery.data && !modern && <div className="text-xs">{t('logs.legacy')}</div>}
       </div>
 
       <div
@@ -446,12 +563,7 @@ export function LogResource() {
             className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-destructive/30 p-3 text-sm"
           >
             <span>{t(isLogSnapshotUnstable(logsQuery.error) ? 'logs.snapshotUnstable' : 'logs.queryFailed')}</span>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={logsQuery.isFetching}
-              onClick={() => void logsQuery.refetch()}
-            >
+            <Button variant="outline" size="sm" disabled={logsQuery.isFetching} onClick={refreshLogs}>
               {t('logs.retry')}
             </Button>
           </div>
@@ -461,14 +573,85 @@ export function LogResource() {
             {logsQuery.isLoading ? t(logsQuery.failureCount > 0 ? 'logs.retrying' : 'logs.loading') : t('logs.empty')}
           </div>
         ) : (
-          <div className="space-y-1.5">
-            {entries.map((entry) => (
-              <LogEntryItem key={entry.id} entry={entry} />
+          <div ref={logListRef} className="space-y-1.5">
+            {newestFirst.map((entry) => (
+              <LogEntryItem
+                key={`${generation}-${entry.id}`}
+                entry={entry}
+                strict={strict}
+                historical={outsideCapture(runtimeLevel, entry.level)}
+                nodeNames={nodeNames.display}
+                onCopy={copy}
+              />
             ))}
           </div>
         )}
       </div>
 
+      <footer className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-xs text-muted-foreground">
+        <span>
+          {t('logs.stats', {
+            shown: entries.length,
+            stored: modern ? feed.totals.stored : '—',
+            dropped: modern ? feed.totals.dropped : '—',
+          })}
+        </span>
+        <span>
+          {feed.lastSync > 0 && (
+            <span>{t('logs.lastSync', { time: new Date(feed.lastSync).toLocaleTimeString() })} · </span>
+          )}
+          {t(`logs.${feed.status}`, { defaultValue: feed.status })} {paused && t('logs.paused')}
+        </span>
+      </footer>
+      <Dialog open={manualCopy?.strict === strict} onOpenChange={(open) => !open && setManualCopy(undefined)}>
+        <DialogContent
+          onOpenAutoFocus={(event) => {
+            event.preventDefault()
+            copyFieldRef.current?.focus()
+            copyFieldRef.current?.select()
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{t('logs.manualCopy')}</DialogTitle>
+          </DialogHeader>
+          <Textarea
+            ref={copyFieldRef}
+            className="max-h-[50vh] font-mono"
+            aria-label={t('logs.copy')}
+            value={manualCopy?.text ?? ''}
+            readOnly
+          />
+        </DialogContent>
+      </Dialog>
+      <Dialog open={confirm} onOpenChange={setConfirm}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t('logs.clear')}</DialogTitle>
+          </DialogHeader>
+          <p>{t('logs.confirmClear')}</p>
+          <DialogFooter>
+            <Button variant="outline" disabled={clearLogsMutation.isPending} onClick={() => setConfirm(false)}>
+              {t('confirmModal.cancel')}
+            </Button>
+            <Button
+              disabled={clearLogsMutation.isPending}
+              loading={clearLogsMutation.isPending}
+              onClick={async () => {
+                if (clearLogsMutation.isPending) return
+                try {
+                  await clearLogsMutation.mutateAsync()
+                } catch {
+                  await logsQuery.refetch()
+                } finally {
+                  setConfirm(false)
+                }
+              }}
+            >
+              {t('confirmModal.confirm')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
         <DialogContent className="max-w-[calc(100vw-1rem)] p-4 sm:max-w-lg sm:p-6">
           <DialogHeader>
@@ -481,7 +664,7 @@ export function LogResource() {
               value={settingsEntries}
               min={settingsQuery.data?.minMaxEntries}
               max={settingsQuery.data?.maxMaxEntries}
-              onChange={(event) => setSettingsEntries(event.target.value)}
+              onChange={(event) => setEntriesDraft(event.target.value)}
               description={
                 settingsQuery.data
                   ? t('logs.maxEntriesRange', {
@@ -497,7 +680,7 @@ export function LogResource() {
               value={settingsMaxMb}
               min={settingsQuery.data ? Math.round(settingsQuery.data.minMaxBytes / 1024 / 1024) : undefined}
               max={settingsQuery.data ? Math.round(settingsQuery.data.maxMaxBytes / 1024 / 1024) : undefined}
-              onChange={(event) => setSettingsMaxMb(event.target.value)}
+              onChange={(event) => setSizeDraft(event.target.value)}
               description={
                 settingsQuery.data
                   ? t('logs.maxBytesRange', {
